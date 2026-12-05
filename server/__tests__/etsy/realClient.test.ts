@@ -88,6 +88,38 @@ describe('RealEtsyClient request safety', () => {
     mockPrisma.etsyCredentials.update.mockResolvedValue(credentials());
   });
 
+  it('fetches inventory from the dedicated batch route in chunks of at most 100 IDs', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const ids = new URL(url).searchParams.get('listing_ids')!.split(',').map(Number);
+      return jsonResponse({
+        results: ids.map((listing_id) => ({
+          listing_id,
+          inventory: listing_id === 2 ? null : {
+            products: [], price_on_property: [], quantity_on_property: [], sku_on_property: [],
+          },
+        })),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new RealEtsyClient({
+      requestLimiter: new EtsyRequestLimiter({ delayMs: 0, maxUpdatesPerMinute: 100 }),
+    });
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1);
+
+    const results = await client.getListingsInventoryByListingIds(ids);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      `https://api.etsy.com/v3/application/listings/batch/inventory?listing_ids=${ids.slice(0, 100).join(',')}`,
+      'https://api.etsy.com/v3/application/listings/batch/inventory?listing_ids=101',
+    ]);
+    expect(results.map(({ listing_id }) => listing_id)).toEqual(ids);
+    expect(results[0]).toEqual({ listing_id: 1, inventory: inventoryResponse(1) });
+    expect(results[1]).toEqual({ listing_id: 2, inventory: null });
+    expect(results[100].inventory).toEqual(inventoryResponse(101));
+    await expect(client.getListingsInventoryByListingIds([])).resolves.toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('runs all Etsy requests through the shared limiter', async () => {
     let currentTime = 0;
     const starts: number[] = [];

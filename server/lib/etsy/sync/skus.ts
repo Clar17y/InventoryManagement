@@ -315,7 +315,7 @@ export async function getDuplicateSkuReport(listingIds?: string[]) {
     .filter((hamper) => hamper.etsyListingId)
     .map((hamper) => parseInt(hamper.etsyListingId!, 10));
 
-  const listings = await etsyClient.getListingsByListingIds(allListingIds, ['Inventory']);
+  const listings = await etsyClient.getListingsInventoryByListingIds(allListingIds);
   const listingsById = new Map(listings.map((listing) => [listing.listing_id, listing]));
 
   const listingReports: DuplicateSkuListingReport[] = [];

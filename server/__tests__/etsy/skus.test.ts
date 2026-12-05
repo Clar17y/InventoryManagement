@@ -15,7 +15,7 @@ vi.mock('../../lib/prisma', () => ({
 vi.mock('../../lib/etsyClient', () => ({
   etsyClient: {
     getListingInventory: vi.fn(),
-    getListingsByListingIds: vi.fn(),
+    getListingsInventoryByListingIds: vi.fn(),
     updateListingInventory: vi.fn(),
   },
 }));
@@ -49,7 +49,7 @@ const mockPrisma = prisma as unknown as {
 
 const mockEtsyClient = etsyClient as unknown as {
   getListingInventory: ReturnType<typeof vi.fn>;
-  getListingsByListingIds: ReturnType<typeof vi.fn>;
+  getListingsInventoryByListingIds: ReturnType<typeof vi.fn>;
   updateListingInventory: ReturnType<typeof vi.fn>;
 };
 
@@ -122,7 +122,7 @@ describe('SKU Sync', () => {
       },
     ]);
 
-    mockEtsyClient.getListingsByListingIds.mockResolvedValue([
+    mockEtsyClient.getListingsInventoryByListingIds.mockResolvedValue([
       {
         listing_id: 1234567890,
         inventory: {
@@ -214,7 +214,7 @@ describe('SKU Sync', () => {
       },
     ]);
 
-    mockEtsyClient.getListingsByListingIds.mockResolvedValue([
+    mockEtsyClient.getListingsInventoryByListingIds.mockResolvedValue([
       {
         listing_id: 4389575255,
         title: 'New Parent Survival Kit - Medium',

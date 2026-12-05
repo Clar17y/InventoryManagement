@@ -8,7 +8,7 @@ Status: implemented in `server/lib/etsy/inventoryCache.ts` and used by:
 Includes:
 - TTL-based in-memory cache + inflight dedupe for `getListingInventory`
 - Cache invalidation after writes
-- Batch inventory fetch via `getListingsByListingIds(..., ['Inventory'])` when possible
+- Batch inventory fetch via `getListingsInventoryByListingIds(...)` when possible
 
 ## Why
 Several Etsy sync endpoints fetch listing inventory (`etsyClient.getListingInventory(listingId)`) per hamper/listing:

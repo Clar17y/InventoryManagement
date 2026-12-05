@@ -37,9 +37,10 @@ export interface EtsyListing {
   has_variations: boolean;
 }
 
-// Listing with embedded inventory from batch endpoint
-export interface EtsyListingWithInventory extends EtsyListing {
-  inventory?: EtsyInventory;
+// The dedicated Etsy batch endpoint returns inventory, not listing metadata.
+export interface EtsyBatchInventoryResult {
+  listing_id: number;
+  inventory: EtsyInventory | null;
 }
 
 export interface EtsyProductOffering {
@@ -176,10 +177,7 @@ export interface IEtsyClient {
     offset?: number
   ): Promise<{ listings: EtsyListing[]; count: number }>;
   getListingInventory(listingId: number): Promise<EtsyInventory>;
-  getListingsByListingIds(
-    listingIds: number[],
-    includes?: ('Inventory' | 'Images' | 'Shop')[]
-  ): Promise<EtsyListingWithInventory[]>;
+  getListingsInventoryByListingIds(listingIds: number[]): Promise<EtsyBatchInventoryResult[]>;
   updateListingInventory(
     listingId: number,
     products: EtsyInventoryUpdateProduct[],

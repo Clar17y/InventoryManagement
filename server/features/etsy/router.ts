@@ -511,9 +511,14 @@ router.get('/listings', async (req, res) => {
         const listings = await fetchAllActiveListings(etsyClient);
         const count = listings.length;
 
-        // Fetch inventory for all listings in a single batch call
-        const listingIds = listings.map(l => l.listing_id);
-        const listingsWithInventory = await etsyClient.getListingsByListingIds(listingIds, ['Inventory']);
+        const inventories = await etsyClient.getListingsInventoryByListingIds(
+            listings.map(l => l.listing_id)
+        );
+        const inventoryById = new Map(inventories.map(l => [l.listing_id, l.inventory]));
+        const listingsWithInventory = listings.map(listing => {
+            const inventory = inventoryById.get(listing.listing_id);
+            return inventory ? { ...listing, inventory } : listing;
+        });
 
         res.json({ listings: listingsWithInventory, count });
     } catch (error) {
@@ -530,9 +535,9 @@ router.post('/import', async (req, res) => {
     try {
         const listings = await fetchAllActiveListings(etsyClient);
 
-        // Pre-fetch all inventories in a single batch call
+        // Pre-fetch inventories in batches before importing listings.
         const listingIds = listings.map(l => l.listing_id);
-        const listingsWithInventory = await etsyClient.getListingsByListingIds(listingIds, ['Inventory']);
+        const listingsWithInventory = await etsyClient.getListingsInventoryByListingIds(listingIds);
         const inventoryMap = new Map(
             listingsWithInventory
                 .filter(l => l.inventory)

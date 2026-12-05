@@ -4,7 +4,7 @@ import {
   EtsyApiError,
   EtsyShop,
   EtsyListing,
-  EtsyListingWithInventory,
+  EtsyBatchInventoryResult,
   EtsyInventory,
   EtsyReceipt,
   EtsyPayment,
@@ -276,24 +276,29 @@ export class RealEtsyClient implements IEtsyClient {
     return response;
   }
 
-  async getListingsByListingIds(
-    listingIds: number[],
-    includes?: ('Inventory' | 'Images' | 'Shop')[]
-  ): Promise<EtsyListingWithInventory[]> {
+  async getListingsInventoryByListingIds(listingIds: number[]): Promise<EtsyBatchInventoryResult[]> {
     if (listingIds.length === 0) return [];
 
     const BATCH_SIZE = 100; // Etsy API limit
-    const allResults: EtsyListingWithInventory[] = [];
+    const allResults: EtsyBatchInventoryResult[] = [];
 
     for (let i = 0; i < listingIds.length; i += BATCH_SIZE) {
       const chunk = listingIds.slice(i, i + BATCH_SIZE);
       const idsParam = chunk.join(',');
-      const includesParam = includes?.length ? `&includes=${includes.join(',')}` : '';
 
-      const response = await this.request<{ results: EtsyListingWithInventory[] }>(
-        `/application/listings/batch?listing_ids=${idsParam}${includesParam}`
-      );
-      allResults.push(...(response.results || []));
+      const response = await this.request<{
+        results: Array<{
+          listing_id: number;
+          inventory: Omit<EtsyInventory, 'listing_id'> | null;
+        }>;
+      }>(`/application/listings/batch/inventory?listing_ids=${idsParam}`);
+      for (const { listing_id, inventory } of response.results ?? []) {
+        allResults.push({
+          listing_id,
+          // Our inventory shape expects the ID inside inventory as well.
+          inventory: inventory ? { ...inventory, listing_id } : null,
+        });
+      }
     }
 
     return allResults;

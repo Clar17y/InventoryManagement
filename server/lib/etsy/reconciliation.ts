@@ -28,7 +28,7 @@ async function fetchInventoryForListings(
   const inventoryMap = new Map<number, EtsyInventory>();
 
   try {
-    const listings = await client.getListingsByListingIds(listingIds, ['Inventory']);
+    const listings = await client.getListingsInventoryByListingIds(listingIds);
     for (const listing of listings) {
       if (listing.inventory) {
         inventoryMap.set(listing.listing_id, listing.inventory);

@@ -1,5 +1,5 @@
 import { etsyClient } from '../etsyClient';
-import { EtsyInventory, EtsyListingWithInventory } from './types';
+import { EtsyBatchInventoryResult, EtsyInventory } from './types';
 
 // =============================================================================
 // Configuration
@@ -118,10 +118,10 @@ async function fetchAndCache(listingId: number): Promise<EtsyInventory> {
 
 /**
  * Populate cache from batch results.
- * Call this after using getListingsByListingIds with Inventory include.
+ * Call this after using the dedicated batch inventory endpoint.
  */
 export function populateCacheFromBatchResults(
-    listings: Array<{ listing_id: number; inventory?: EtsyInventory }>
+    listings: EtsyBatchInventoryResult[]
 ): void {
     const now = Date.now();
     const ttlMs = getCacheTtlMs();
@@ -159,7 +159,7 @@ export async function getListingInventoriesBatched(
 
     // Batch fetch uncached
     if (uncachedIds.length > 0) {
-        const listings = await etsyClient.getListingsByListingIds(uncachedIds, ['Inventory']);
+        const listings = await etsyClient.getListingsInventoryByListingIds(uncachedIds);
         populateCacheFromBatchResults(listings);
         for (const listing of listings) {
             if (listing.inventory) {

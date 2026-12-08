@@ -9,6 +9,7 @@ import {
   ReconciliationMissingSku,
   ReconciliationOrphanedHamper,
   ReconciliationQuantityDiff,
+  ReconciliationUncheckedQuantity,
   ReconciliationSummary,
 } from './types';
 import { fetchAllActiveListings } from './pagination';
@@ -24,7 +25,7 @@ import { decodeHtmlEntities } from './utils';
 async function fetchInventoryForListings(
   client: IEtsyClient,
   listingIds: number[]
-): Promise<Map<number, EtsyInventory>> {
+): Promise<Map<number, EtsyInventory> | null> {
   const inventoryMap = new Map<number, EtsyInventory>();
 
   try {
@@ -36,6 +37,7 @@ async function fetchInventoryForListings(
     }
   } catch (error) {
     console.warn('Failed to fetch inventories in batch:', error);
+    return null;
   }
 
   return inventoryMap;
@@ -173,6 +175,8 @@ export async function generateReconciliationReport(
   const variantsMissingSku: ReconciliationMissingSku[] = [];
   const orphanedHampers: ReconciliationOrphanedHamper[] = [];
   const quantityDifferences: ReconciliationQuantityDiff[] = [];
+  const uncheckedQuantities: ReconciliationUncheckedQuantity[] = [];
+  let quantityChecked = 0;
   let errorCount = 0;
 
   // Fetch all Etsy listings
@@ -184,14 +188,16 @@ export async function generateReconciliationReport(
     errorCount++;
   }
 
+  const listingsFetched = errorCount === 0;
+
   // Build set of Etsy listing IDs for quick lookup
   const etsyListingIds = new Set(etsyListings.map((l) => String(l.listing_id)));
 
   // Fetch inventory for all listings
-  const inventoryMap = await fetchInventoryForListings(
-    client,
-    etsyListings.map((l) => l.listing_id)
-  );
+  const inventoryMap = etsyListings.length > 0
+    ? await fetchInventoryForListings(client, etsyListings.map((l) => l.listing_id))
+    : new Map<number, EtsyInventory>();
+  if (!inventoryMap) errorCount++;
 
   // Fetch all local hampers with Etsy mappings
   const hampers = await prisma.hamper.findMany({
@@ -244,7 +250,7 @@ export async function generateReconciliationReport(
   for (const listing of etsyListings) {
     const listingIdStr = String(listing.listing_id);
     if (!hampersByEtsyId.has(listingIdStr)) {
-      const inventory = inventoryMap.get(listing.listing_id);
+      const inventory = inventoryMap?.get(listing.listing_id);
       newListings.push({
         listingId: listing.listing_id,
         title: decodeHtmlEntities(listing.title),
@@ -256,7 +262,7 @@ export async function generateReconciliationReport(
 
   // Check for orphaned hampers (in local DB but not on Etsy)
   for (const hamper of hampers) {
-    if (hamper.etsyListingId && !etsyListingIds.has(hamper.etsyListingId)) {
+    if (listingsFetched && hamper.etsyListingId && !etsyListingIds.has(hamper.etsyListingId)) {
       orphanedHampers.push({
         hamperId: hamper.id,
         hamperName: hamper.name,
@@ -270,7 +276,44 @@ export async function generateReconciliationReport(
     if (!hamper.etsyListingId) continue;
 
     const listingId = parseInt(hamper.etsyListingId, 10);
-    const inventory = inventoryMap.get(listingId);
+    const inventory = inventoryMap?.get(listingId);
+    const etsyListingId = hamper.etsyListingId;
+
+    function checkQuantity(
+      etsySku: string | null,
+      variantName: string,
+      product: EtsyInventory['products'][number] | undefined,
+      variantId?: string
+    ) {
+      const row = { etsyListingId, hamperId: hamper.id, hamperName: hamper.name, etsySku, variantName };
+      const etsyQty = product?.offerings?.[0]?.quantity;
+      if (typeof etsyQty !== 'number' || !Number.isFinite(etsyQty)) {
+        let reason: ReconciliationUncheckedQuantity['reason'] = 'quantity_unavailable';
+        if (listingsFetched && !etsyListingIds.has(etsyListingId)) {
+          reason = 'listing_not_active';
+        } else if (!inventory) {
+          reason = 'inventory_unavailable';
+        } else if (variantId && !etsySku) {
+          reason = 'sku_missing';
+        } else if (variantId && !product) {
+          reason = 'sku_not_found';
+        }
+        uncheckedQuantities.push({ ...row, reason });
+        return;
+      }
+
+      quantityChecked++;
+      const canMake = calculateCanMake(hamper as HamperWithRelations, variantId);
+      if (etsyQty !== canMake) {
+        quantityDifferences.push({
+          ...row,
+          etsyQuantity: etsyQty,
+          computedCanMake: canMake,
+          difference: canMake - etsyQty,
+        });
+      }
+    }
+
 
     if (hamper.hasVariants && hamper.variants.length > 0) {
       for (const variant of hamper.variants) {
@@ -282,6 +325,7 @@ export async function generateReconciliationReport(
             variantId: variant.id,
             variantName: variant.name,
           });
+          checkQuantity(null, variant.name, undefined, variant.id);
           continue;
         }
 
@@ -313,45 +357,11 @@ export async function generateReconciliationReport(
           }
         }
 
-        // Check quantity difference
-        if (etsyProduct) {
-          const etsyQty = etsyProduct.offerings[0]?.quantity ?? 0;
-          const canMake = calculateCanMake(hamper as HamperWithRelations, variant.id);
-
-          if (etsyQty !== canMake) {
-            quantityDifferences.push({
-              etsyListingId: hamper.etsyListingId,
-              hamperId: hamper.id,
-              hamperName: hamper.name,
-              etsySku: variant.etsySku,
-              variantName: variant.name,
-              etsyQuantity: etsyQty,
-              computedCanMake: canMake,
-              difference: canMake - etsyQty,
-            });
-          }
-        }
+        checkQuantity(variant.etsySku, variant.name, etsyProduct, variant.id);
       }
     } else {
-      // Non-variant hamper
-      if (inventory && inventory.products.length > 0) {
-        const firstProduct = inventory.products[0];
-        const etsyQty = firstProduct.offerings[0]?.quantity ?? 0;
-        const canMake = calculateCanMake(hamper as HamperWithRelations);
-
-        if (etsyQty !== canMake) {
-          quantityDifferences.push({
-            etsyListingId: hamper.etsyListingId,
-            hamperId: hamper.id,
-            hamperName: hamper.name,
-            etsySku: firstProduct.sku || null,
-            variantName: 'Default',
-            etsyQuantity: etsyQty,
-            computedCanMake: canMake,
-            difference: canMake - etsyQty,
-          });
-        }
-      }
+      const firstProduct = inventory?.products[0];
+      checkQuantity(firstProduct?.sku || null, 'Default', firstProduct);
     }
   }
 
@@ -362,6 +372,8 @@ export async function generateReconciliationReport(
     mappedHampers,
     unmappedListings: newListings.length,
     syncNeeded: quantityDifferences.length,
+    quantityChecked,
+    quantityUnchecked: uncheckedQuantities.length,
     errors: errorCount,
   };
 
@@ -372,6 +384,7 @@ export async function generateReconciliationReport(
     variantsMissingSku,
     orphanedHampers,
     quantityDifferences,
+    uncheckedQuantities,
     summary,
   };
 }

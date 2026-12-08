@@ -324,11 +324,22 @@ export interface ReconciliationQuantityDiff {
   difference: number;
 }
 
+export interface ReconciliationUncheckedQuantity {
+  etsyListingId: string;
+  hamperId: string;
+  hamperName: string;
+  etsySku: string | null;
+  variantName: string;
+  reason: 'listing_not_active' | 'inventory_unavailable' | 'sku_missing' | 'sku_not_found' | 'quantity_unavailable';
+}
+
 export interface ReconciliationSummary {
   totalListings: number;
   mappedHampers: number;
   unmappedListings: number;
   syncNeeded: number;
+  quantityChecked: number;
+  quantityUnchecked: number;
   errors: number;
 }
 
@@ -339,5 +350,6 @@ export interface ReconciliationReport {
   variantsMissingSku: ReconciliationMissingSku[];
   orphanedHampers: ReconciliationOrphanedHamper[];
   quantityDifferences: ReconciliationQuantityDiff[];
+  uncheckedQuantities: ReconciliationUncheckedQuantity[];
   summary: ReconciliationSummary;
 }

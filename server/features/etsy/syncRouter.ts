@@ -147,7 +147,8 @@ router.post('/orders/import-bulk', async (req, res) => {
  * - variantsMissingSku: Local variants without etsySku set
  * - orphanedHampers: Local hampers with etsyListingId pointing to non-existent listings
  * - quantityDifferences: Listings where Etsy qty differs from computed can-make
- * - summary: Overview counts
+ * - uncheckedQuantities: Mapped hampers or variants whose Etsy quantity could not be checked
+ * - summary: Overview counts, including checked and unchecked quantities
  */
 router.get('/reconciliation', async (req, res) => {
     try {

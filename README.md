@@ -6,6 +6,8 @@ Mobile-first inventory, costing, and margin tracking for a hamper / kit business
 
 - Lot-based inventory with expiry dates and FIFO allocation
 - Barcode scanning (camera or handheld scanner input) for fast stock entry
+- Purchase receipt photos with on-device text recognition and a stock draft to review
+- Per-order Etsy import results with stock explanations, substitutions and retries
 - Hamper definitions with category-based requirements and real-time "can make" availability
 - Sales recording with automatic stock consumption and margin calculation (including Etsy fees)
 - Business expenses tracking (packaging, ads, postage, etc.)
@@ -23,12 +25,13 @@ Mobile-first inventory, costing, and margin tracking for a hamper / kit business
 | ORM | Prisma |
 | Auth | Supabase (magic links) |
 | Barcode | html5-qrcode |
+| Receipt scanning | Tesseract.js with locally served English language data |
 
 ## Quick Start (Development)
 
 ### Prerequisites
 
-- Node.js 20+
+- Node.js 20.19+ or 22.12+ (22 or 24 recommended)
 - PostgreSQL database (Neon works well)
 - Supabase project (Auth)
 
@@ -62,7 +65,7 @@ Optional:
 
 - `ETSY_MODE=mock` to run without Etsy credentials
 - `ETSY_API_KEY` and `ETSY_REDIRECT_URI` for real Etsy integration
-- `ETSY_PAYMENT_FEES_VALIDATED=false` (keep disabled until the two-receipt Payment/statement validation in the [Etsy fee reconciliation runbook](docs/ETSY_OFFSITE_FEE_RUNBOOK.md) passes)
+- The Etsy connection already requests `transactions_r`. No extra token is needed for ledger checks. The retired `ETSY_PAYMENT_FEES_VALIDATED` flag has no effect.
 
 ## Auth
 
@@ -75,9 +78,11 @@ For local development only, you can bypass auth by setting either:
 
 ## Production (Single Server)
 
-The Express server can serve the built frontend from `dist/`.
+The Express server can serve the built frontend from `dist/`. Generate Prisma Client and apply pending migrations before enabling the new server. The receipt import uses `20270101133700_add_stock_receipt_import` to recognise retries of the same draft. Migration `20270101151000_etsy_ledger_verification` adds the automatic check schedule and verification fields without changing historical fees. Include the entire `dist/ocr/` directory in the deployment. The scanner loads those assets only when a photo is selected.
 
 ```bash
+npm run db:generate
+npx prisma migrate deploy
 npm run build
 npx tsx server/index.ts
 ```
@@ -104,9 +109,19 @@ Then open `http://localhost:3001` (or set `PORT` to choose a different port).
 - [`docs/superpowers/specs/2026-08-11-etsy-offsite-fee-reconciliation-design.md`](docs/superpowers/specs/2026-08-11-etsy-offsite-fee-reconciliation-design.md) (Etsy Offsite Ads reconciliation design)
 - `docs/PROGRESS.md` (development notes / handoff)
 
+### Importing sales and stock
+
+In **Sales → Import Etsy orders**, check what you paid for postage. Failed orders stay in the list. Tap the category in a stock warning to inspect recorded stock, then add any unrecorded purchase or choose the stock actually packed. A substitution covers the whole requirement, including any original stock used. Retry the affected order. **Historical orders only** skips stock checks and deductions and requires confirmation.
+
+In **Stock → Add Stock → Scan receipt**, take a photo, choose an image or paste the receipt text. Check the product, quantity in stock units and final price for each line. For an unmatched purchase, search by name, scan a barcode with the camera or focus the product field and use a handheld scanner. A line for two teas costing £3 together should show a quantity of 2, £3.00 total and £1.50 each. Check discounts and ignored lines against the original before saving.
+
+The photo stays in the browser. The app looks up candidate product names in its own catalogue. Only confirmed lines create lots. Saving the same draft again is safe after an interrupted response. A new scan starts a new draft, so check existing stock before rescanning. The scanner does not create a separate expense or store a copy of the receipt.
+
 ### Etsy Offsite Ads fee reconciliation
 
-The guarded workflow is in **Sales → Etsy order sync → Etsy fee reconciliation**. Payment and statement previews are read-only; apply buttons require the current preview fingerprint. Keep `ETSY_PAYMENT_FEES_VALIDATED=false` until one attributed and one non-attributed receipt agree with their Etsy statement gross, fees, net, Offsite fee, VAT, signs, currency, and fee categories. The runbook is the required procedure before any production apply.
+New single and batch Etsy imports queue fee checks in the sale transaction. The server reads the connected shop’s ledger in the background, including the VAT linked to each fee. The fee estimate uses the item subtotal and adds delivery once. When verified, the order uses Etsy’s actual charges plus the existing listing estimate, shown separately. Shop-wide and renewal charges stay separate.
+
+Open **Sales → Import Etsy orders → Review fees** for counts and the monthly CSV fallback. **Verified by Etsy ledger** identifies completed checks. The app waits until 24 hours after the UK month ends or the latest relevant posting, whichever is later, before confirming there was no Offsite Ads fee. Expand an order needing attention for its reason and **Check again**. Refunds and ambiguous evidence can still require a statement or manual check. Payment-only results are diagnostic. See the [fee reconciliation runbook](docs/ETSY_OFFSITE_FEE_RUNBOOK.md) for rollout and recovery.
 
 ## License
 

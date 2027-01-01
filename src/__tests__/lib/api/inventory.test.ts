@@ -7,6 +7,7 @@ vi.mock('../../../lib/api/request', () => ({
 
 import { inventory, type InventoryLot, type CategoryLot } from '../../../lib/api/inventory';
 import {
+  inventoryAddReceiptResponseSchema,
   inventoryByCategoryResponseSchema,
   inventoryExpiringResponseSchema,
   inventoryLotsByCategoryResponseSchema,
@@ -154,6 +155,24 @@ describe('inventory API', () => {
       });
     });
   });
+
+  it('submits reviewed receipt items together with their draft ID and prices in pence', async () => {
+    const data = {
+      requestId: 'da75ce51-aade-48ab-b432-eac23113db93',
+      items: [
+        { productId: 'c123456789abcd', quantity: 3, totalPence: 299 },
+        { productId: 'c123456789abce', quantity: 1, totalPence: 80 },
+      ],
+    }
+    const result = { alreadyImported: false, added: 2 }
+    mockRequestWithSchema.mockResolvedValue(result)
+    expect(await inventory.addReceipt(data)).toEqual(result)
+    expect(mockRequestWithSchema).toHaveBeenCalledExactlyOnceWith(
+      '/inventory/receipts', inventoryAddReceiptResponseSchema, {
+        method: 'POST', body: JSON.stringify(data),
+      },
+    )
+  })
 
   describe('updateLot', () => {
     it('calls request with PUT and partial data', async () => {

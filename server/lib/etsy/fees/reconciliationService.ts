@@ -8,7 +8,6 @@ import { allocateOrderPence } from './calculations'
 import { fingerprintReconciliationInput } from './fingerprint'
 import { groupSalesByReceipt } from './grouping'
 import { parseEtsyStatement, type ParsedEtsyStatement } from './statementParser'
-import { isPaymentFeeValidationEnabled } from './paymentNormalizer'
 import type {
   NormalizedOrderEvidence,
   SaleFeeProposal,
@@ -100,8 +99,13 @@ export interface NewStatementImport {
   checksum: string
 }
 
+export interface StatementSaleSnapshot extends SaleFeeSnapshot {
+  /** A new import is still queued for its first ledger result. */
+  ledgerCheckPending?: boolean
+}
+
 export interface FeeReconciliationRepository {
-  listEtsySaleSnapshots(): Promise<SaleFeeSnapshot[]>
+  listEtsySaleSnapshots(): Promise<StatementSaleSnapshot[]>
   countEtsyFeeReconciliationStatuses?(): Promise<FeeReconciliationStatusCount[]>
   findStatementImportByChecksum(checksum: string): Promise<SavedStatementImport | null>
   transaction<T>(work: (tx: FeeReconciliationTransaction) => Promise<T>): Promise<T>
@@ -119,11 +123,25 @@ export interface FeeReconciliationTransaction {
 }
 
 export class StatementReconciliationConflictError extends Error {
-  readonly code = 'STATEMENT_RECONCILIATION_CONFLICT'
+  readonly code: string = 'STATEMENT_RECONCILIATION_CONFLICT'
 
   constructor(message: string) {
     super(message)
     this.name = 'StatementReconciliationConflictError'
+  }
+}
+
+/** A later credit needs its original statement first. Revision consent cannot replace it. */
+export class StatementPrerequisiteError extends StatementReconciliationConflictError {
+  override readonly code = 'STATEMENT_PREREQUISITE_REQUIRED'
+
+  constructor(receiptIds: readonly string[]) {
+    const orders = receiptIds.length === 1 ? 'order' : 'orders'
+    super(
+      `This statement has a later credit for ${orders} ${receiptIds.join(', ')}, but the original charge has not been imported from a statement. `
+      + 'Nothing was saved. Import the statement containing the original charge first, then preview this file again.',
+    )
+    this.name = 'StatementPrerequisiteError'
   }
 }
 
@@ -189,7 +207,11 @@ function statementItemizationMatches(
 ): boolean {
   const allocationBySaleId = new Map(allocations.map((allocation) => [allocation.saleId, allocation]))
   return snapshots.every((snapshot) => {
-    if (snapshot.status !== 'STATEMENT_VERIFIED') return true
+    // Preserve the last verified itemisation through a failed or pending
+    // recheck. A CSV without the ad row must not silently erase the fee.
+    const previousLedger = snapshot.status === 'LEDGER_VERIFIED'
+      || (snapshot.etsyFeeReconciliationSource === 'ETSY_LEDGER' && snapshot.offsiteAdsAttributed != null)
+    if (snapshot.status !== 'STATEMENT_VERIFIED' && !previousLedger) return true
     const allocation = allocationBySaleId.get(snapshot.id)
     if (!allocation) return false
     if (snapshot.offsiteAdsAttributed !== undefined
@@ -254,6 +276,31 @@ function hasMixedStatementOperations(evidence: NormalizedOrderEvidence): boolean
     evidence.statement.vatOnOffsiteAdsFee.operation,
   ]
   return operations.includes('credit_adjustment') && operations.includes('absolute')
+}
+
+function awaitsOriginalStatement(snapshot: StatementSaleSnapshot): boolean {
+  if (isManualVerification(snapshot)) return false
+  return snapshot.status === 'LEDGER_VERIFIED'
+    || snapshot.etsyFeeReconciliationSource === 'ETSY_LEDGER'
+    || (snapshot.status === 'PENDING' && snapshot.ledgerCheckPending === true)
+}
+
+/**
+ * Applying a file permanently consumes its checksum. Refuse the whole file
+ * before any write so its credits can be replayed after the original statement.
+ */
+function groupStatementSales(parsed: ParsedEtsyStatement, snapshots: readonly StatementSaleSnapshot[]) {
+  const missing: string[] = []
+  const groups = Array.from(parsed.evidenceByReceipt.values(), evidenceItem => {
+    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
+    if (isCreditAdjustment(evidenceItem) && !hasMixedStatementOperations(evidenceItem)
+      && grouped.some(awaitsOriginalStatement)) {
+      missing.push(evidenceItem.receiptId)
+    }
+    return { evidenceItem, grouped }
+  })
+  if (missing.length) throw new StatementPrerequisiteError(missing)
+  return groups
 }
 
 function trustedPriorFailure(
@@ -668,15 +715,15 @@ async function buildStatementPlan(
   db: FeeReconciliationRepository,
 ): Promise<ReconciliationPlan> {
   const snapshots = await db.listEtsySaleSnapshots()
-  const evidence = [...parsed.evidenceByReceipt.values()]
+  // Check every order before revision conflicts, which the operator can confirm.
+  const groups = groupStatementSales(parsed, snapshots)
   const summary = createEmptyFeeReconciliationSummary()
   const changes: FeeOrderChange[] = []
   const salePlans: SalePlan[] = []
 
-  for (const evidenceItem of evidence) {
+  for (const { evidenceItem, grouped } of groups) {
     if (evidenceItem.attributed === true) summary.attributed += 1
     if (evidenceItem.attributed === false) summary.notAttributed += 1
-    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
     if (grouped.length === 0) {
       summary.unmatched += 1
       changes.push(createUnmatchedChange(evidenceItem.receiptId, evidenceItem))
@@ -819,231 +866,6 @@ export async function applyStatementReconciliation(
   }
 }
 
-export interface PaymentReconciliationResult extends FeeReconciliationPreview {
-  applied: boolean
-}
-
-function paymentChange(
-  receiptId: string,
-  snapshots: readonly SaleFeeSnapshot[],
-  plans: readonly SalePlan[],
-): FeeOrderChange {
-  const oldFeesPence = addPence(snapshots.map((snapshot) => snapshot.etsyFeesPence), 'old fees')
-  const newFeesPence = addPence(plans.map((plan) => plan.proposal.etsyFeesPence), 'new fees')
-  const oldNetRevenuePence = addPence(snapshots.map((snapshot) => snapshot.netRevenuePence), 'old net revenue')
-  const newNetRevenuePence = addPence(plans.map((plan) => plan.proposal.netRevenuePence), 'new net revenue')
-  const marginDeltaPence = addPence(
-    plans.map((plan, index) => plan.proposal.marginPence - snapshots[index]!.marginPence),
-    'margin delta',
-  )
-  const changed = plans.some((plan) => plan.changed)
-  const status = plans.find((plan) => plan.proposal.status === 'STATEMENT_VERIFIED')?.proposal.status
-    ?? plans.find((plan) => plan.proposal.status === 'MANUALLY_VERIFIED')?.proposal.status
-    ?? plans[0]?.proposal.status
-    ?? null
-  return {
-    receiptId,
-    saleIds: snapshots.map((snapshot) => snapshot.id),
-    oldStatus: snapshots[0]?.status ?? null,
-    newStatus: status,
-    attributed: null,
-    oldFeesPence,
-    newFeesPence,
-    feeDeltaPence: newFeesPence - oldFeesPence,
-    oldNetRevenuePence,
-    newNetRevenuePence,
-    marginDeltaPence,
-    offsiteAdsFeePence: null,
-    vatOnOffsiteAdsFeePence: null,
-    source: 'ETSY_PAYMENT_API',
-    outcome: changed ? 'changed' : 'unchanged',
-    allocations: [],
-  }
-}
-
-interface AllocatedPaymentEvidence {
-  grossPence: number
-  feesPence: number
-  netPence: number
-}
-
-function allocatePaymentEvidence(
-  evidence: NormalizedOrderEvidence,
-  snapshots: readonly SaleFeeSnapshot[],
-): Map<string, AllocatedPaymentEvidence> {
-  if (evidence.paymentGrossPence === null
-    || evidence.paymentFeesPence === null
-    || evidence.paymentNetPence === null) {
-    return new Map()
-  }
-  const weightedSales = snapshots.map((snapshot) => ({
-    id: snapshot.id,
-    grossRevenuePence: snapshot.grossRevenuePence,
-  }))
-  const gross = allocateOrderPence(evidence.paymentGrossPence, weightedSales)
-  const fees = allocateOrderPence(evidence.paymentFeesPence, weightedSales)
-  const net = allocateOrderPence(evidence.paymentNetPence, weightedSales)
-  return new Map(snapshots.map((snapshot) => [snapshot.id, {
-    grossPence: gross.get(snapshot.id) ?? 0,
-    feesPence: fees.get(snapshot.id) ?? 0,
-    netPence: net.get(snapshot.id) ?? 0,
-  }]))
-}
-
-export async function reconcileImportedPaymentEvidence(
-  evidenceInput: NormalizedOrderEvidence | readonly NormalizedOrderEvidence[],
-  db: FeeReconciliationRepository,
-  expectedFingerprint?: string,
-): Promise<PaymentReconciliationResult> {
-  const evidence = Array.isArray(evidenceInput) ? evidenceInput : [evidenceInput]
-  const snapshots = await db.listEtsySaleSnapshots()
-  const changes: FeeOrderChange[] = []
-  const salePlans: SalePlan[] = []
-  const summary = createEmptyFeeReconciliationSummary()
-
-  for (const evidenceItem of evidence) {
-    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
-    if (grouped.length === 0) {
-      summary.unmatched += 1
-      changes.push(createUnmatchedChange(evidenceItem.receiptId, evidenceItem))
-      continue
-    }
-    summary.matched += 1
-    const plans: SalePlan[] = []
-    const allocatedPayment = allocatePaymentEvidence(evidenceItem, grouped)
-    for (const snapshot of grouped) {
-      if (snapshot.status === 'STATEMENT_VERIFIED') {
-        const proposal = unchangedProposal(snapshot, snapshot.status, 'ETSY_PAYMENT_API')
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      if (isManualVerification(snapshot)) {
-        const proposal = unchangedProposal(
-          snapshot,
-          snapshot.status,
-          snapshot.etsyFeeReconciliationSource ?? null,
-        )
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      if (evidenceItem.paymentFeesPence === null
-        || evidenceItem.paymentGrossPence === null
-        || evidenceItem.paymentNetPence === null) {
-        const proposal = unchangedProposal(snapshot, 'PENDING', 'ETSY_PAYMENT_API')
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      const payment = allocatedPayment.get(snapshot.id)
-      if (!payment) {
-        throw new TypeError(`Payment evidence for ${evidenceItem.receiptId} is missing a complete aggregate`)
-      }
-      const adjustment = calculateFeeAdjustment({
-        etsyFees: snapshot.etsyFeesPence,
-        netRevenue: snapshot.netRevenuePence,
-        margin: snapshot.marginPence,
-      }, payment.feesPence)
-      const proposal: SaleFeeProposal = {
-        saleId: snapshot.id,
-        feeDeltaPence: adjustment.feeDeltaPence,
-        etsyFeesPence: adjustment.etsyFeesPence,
-        netRevenuePence: adjustment.netRevenuePence,
-        marginPence: adjustment.marginPence,
-        offsiteAdsAttributed: null,
-        offsiteAdsFeePence: snapshot.previousOffsiteAdsFeePence,
-        vatOnOffsiteAdsFeePence: snapshot.previousVatOnOffsiteAdsFeePence,
-        etsyPaymentGrossPence: payment.grossPence,
-        etsyPaymentFeesPence: payment.feesPence,
-        etsyPaymentNetPence: payment.netPence,
-        etsyManualResolutionNote: snapshot.etsyManualResolutionNote ?? null,
-        status: 'PAYMENT_SYNCED',
-        source: 'ETSY_PAYMENT_API',
-      }
-      plans.push({
-        snapshot,
-        proposal,
-        allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-        changed: proposalChanged(snapshot, proposal),
-        preserveStatementImportLink: false,
-      })
-    }
-    salePlans.push(...plans)
-    const change = paymentChange(evidenceItem.receiptId, grouped, plans)
-    changes.push(change)
-    summary.oldFeesPence = addPence([summary.oldFeesPence, change.oldFeesPence!], 'summary old fees')
-    summary.newFeesPence = addPence([summary.newFeesPence, change.newFeesPence!], 'summary new fees')
-    summary.marginDeltaPence = addPence([summary.marginDeltaPence, change.marginDeltaPence], 'summary margin delta')
-    for (const plan of plans) {
-      if (plan.changed) summary.changed += 1
-      else summary.unchanged += 1
-    }
-  }
-
-  const fingerprint = fingerprintReconciliationInput(evidence, snapshots)
-  if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) {
-    throw new StatementReconciliationConflictError(
-      'Payment preview is stale; reload sale state and preview again before applying',
-    )
-  }
-  if (salePlans.length === 0) {
-    return {
-      fingerprint,
-      statementChecksum: null,
-      receiptIds: evidence.map((item) => item.receiptId).sort(),
-      summary,
-      changes,
-      applied: false,
-    }
-  }
-  if (!isPaymentFeeValidationEnabled()) {
-    return {
-      fingerprint,
-      statementChecksum: null,
-      receiptIds: evidence.map((item) => item.receiptId).sort(),
-      summary,
-      changes,
-      applied: false,
-    }
-  }
-  await db.transaction(async (tx) => {
-    for (const salePlan of salePlans) {
-      if (salePlan.changed) {
-        await tx.updateSale(
-          salePlan.snapshot.id,
-          salePlan.proposal,
-          null,
-          salePlan.snapshot.updatedAt,
-        )
-      }
-    }
-  })
-  return {
-    fingerprint,
-    statementChecksum: null,
-    receiptIds: evidence.map((item) => item.receiptId).sort(),
-    summary,
-    changes,
-    applied: salePlans.some((plan) => plan.changed),
-  }
-}
-
 function pounds(value: number | null): number | null {
   return value === null ? null : value / 100
 }
@@ -1071,8 +893,9 @@ function snapshotFromPrisma(row: {
   etsyStatementImportId: string | null
   etsyManualResolutionNote: string | null
   etsyStatementImport: { statementMonth: Date } | null
+  etsyLedgerNextCheckAt: Date | null
   updatedAt: Date
-}): SaleFeeSnapshot {
+}): StatementSaleSnapshot {
   const toPence = (value: { toNumber(): number }): number => Math.round(value.toNumber() * 100)
   return {
     id: row.id,
@@ -1092,6 +915,7 @@ function snapshotFromPrisma(row: {
     etsyStatementMonth: statementMonthFromDate(row.etsyStatementImport?.statementMonth ?? null),
     etsyManualResolutionNote: row.etsyManualResolutionNote,
     status: row.etsyFeeReconciliationStatus,
+    ledgerCheckPending: row.etsyLedgerNextCheckAt != null,
     updatedAt: row.updatedAt.toISOString(),
   }
 }
@@ -1130,6 +954,7 @@ export function createPrismaFeeReconciliationRepository(prisma: PrismaClient): F
           etsyStatementImportId: true,
           etsyManualResolutionNote: true,
           etsyStatementImport: { select: { statementMonth: true } },
+          etsyLedgerNextCheckAt: true,
           updatedAt: true,
         },
       })
@@ -1214,6 +1039,12 @@ export function createPrismaFeeReconciliationRepository(prisma: PrismaClient): F
               etsyFeeReconciledAt: new Date(),
               etsyStatementImportId: statementImportId,
               etsyManualResolutionNote: proposal.etsyManualResolutionNote,
+              // Even a credit requiring review must not be silently re-verified
+              // from the original month after a more recent statement arrived.
+              etsyLedgerShopId: null,
+              etsyLedgerNextCheckAt: null,
+              etsyLedgerAttempts: 0,
+              etsyLedgerNote: null,
             },
           })
           if (result.count !== 1) {

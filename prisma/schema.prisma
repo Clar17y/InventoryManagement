@@ -27,6 +27,7 @@ enum EtsyFeeReconciliationStatus {
   NOT_APPLICABLE
   PENDING
   PAYMENT_SYNCED
+  LEDGER_VERIFIED
   STATEMENT_VERIFIED
   MANUALLY_VERIFIED
   MANUAL_REVIEW
@@ -34,6 +35,7 @@ enum EtsyFeeReconciliationStatus {
 
 enum EtsyFeeReconciliationSource {
   ETSY_PAYMENT_API
+  ETSY_LEDGER
   ETSY_STATEMENT
   MANUAL
 }
@@ -104,6 +106,13 @@ model ProductCost {
   createdAt     DateTime  @default(now())
 
   @@index([productId, effectiveFrom])
+}
+
+// A retry of the same reviewed draft must not create more lots. No photo or OCR text is stored.
+model StockReceiptImport {
+  requestId String   @id @db.Uuid
+  itemsHash String
+  createdAt DateTime @default(now())
 }
 
 model InventoryLot {
@@ -231,6 +240,14 @@ model Sale {
   etsyFeeReconciledAt         DateTime?
   etsyStatementImportId       String?
   etsyManualResolutionNote    String?
+
+  // Set only for imports tied to the Etsy shop that supplied the receipt.
+  etsyLedgerShopId      String?
+  etsyLedgerNextCheckAt DateTime?
+  etsyLedgerAttempts    Int       @default(0)
+  etsyLedgerNote        String?
+  // Combined VAT on item, delivery and regulatory fees. Processing and ads have their own VAT fields.
+  vatOnSellerFees       Decimal?  @db.Decimal(10, 2)
   etsyStatementImport         EtsyStatementImport?        @relation(fields: [etsyStatementImportId], references: [id])
 
   lines SaleLine[]
@@ -239,6 +256,7 @@ model Sale {
   @@index([saleChannel])
   @@index([etsyFeeReconciliationStatus])
   @@index([etsyStatementImportId])
+  @@index([etsyLedgerNextCheckAt, id])
 }
 
 model EtsyStatementImport {

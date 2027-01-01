@@ -1,6 +1,8 @@
 import { prisma } from '../prisma';
 import {
   IEtsyClient,
+  EtsyLedgerApi,
+  ETSY_LEDGER_PAGE_SIZE,
   EtsyApiError,
   EtsyShop,
   EtsyListing,
@@ -17,11 +19,11 @@ import {
   logApiRequest,
   logApiResponse,
   logApiError,
-  logDebug,
 } from './debugLogger';
 import { EtsyRequestLimiter, globalEtsyRequestLimiter } from './rateLimiter';
 
 const ETSY_API_BASE = 'https://api.etsy.com/v3';
+const READ_TIMEOUT_MS = 15_000;
 
 interface RealEtsyClientOptions {
   requestLimiter?: EtsyRequestLimiter;
@@ -54,18 +56,24 @@ export class RealEtsyClient implements IEtsyClient {
    * Get credentials for API calls.
    * Prefers the default account (isDefault=true), falls back to first available.
    */
-  private async getCredentialsInternal(): Promise<EtsyCredentialsRecord | null> {
-    // First try to get the default account
-    let credentials = await prisma.etsyCredentials.findFirst({
-      where: { isDefault: true },
-    });
+  private async getCredentialsInternal(expectedShopId?: string): Promise<EtsyCredentialsRecord | null> {
+    // Only unpinned reads may fall back to a different shop.
+    let credentials = expectedShopId === undefined
+      ? await prisma.etsyCredentials.findFirst({ where: { isDefault: true } })
+      : await prisma.etsyCredentials.findFirst({
+          where: { shopId: expectedShopId },
+          orderBy: { isDefault: 'desc' },
+        });
 
     // Fallback to any account if no default set
-    if (!credentials) {
+    if (!credentials && expectedShopId === undefined) {
       credentials = await prisma.etsyCredentials.findFirst();
     }
 
     if (!credentials) return null;
+    if (expectedShopId !== undefined && credentials.shopId !== expectedShopId) {
+      throw new EtsyApiError(409, 'The connected Etsy shop has changed');
+    }
 
     // Check if tokens need refresh (refresh 5 minutes before expiry)
     const now = new Date();
@@ -73,7 +81,13 @@ export class RealEtsyClient implements IEtsyClient {
     const refreshBuffer = 5 * 60 * 1000; // 5 minutes
 
     if (now.getTime() + refreshBuffer > expiresAt.getTime()) {
-      return this.refreshTokensOnce(credentials.id, credentials.refreshToken);
+      if (!credentials.refreshToken) throw new EtsyApiError(401, 'Reconnect this Etsy account');
+      const refreshed = await this.refreshTokensOnce(credentials);
+      if (refreshed.id !== credentials.id || refreshed.shopId !== credentials.shopId
+        || refreshed.userId !== credentials.userId) {
+        throw new EtsyApiError(409, 'The connected Etsy account has changed');
+      }
+      return refreshed;
     }
 
     return credentials;
@@ -98,31 +112,24 @@ export class RealEtsyClient implements IEtsyClient {
     ]);
   }
 
-  private async refreshTokensOnce(
-    credentialsId: string,
-    refreshToken: string
-  ): Promise<EtsyCredentialsRecord> {
+  private async refreshTokensOnce(credentials: EtsyCredentialsRecord): Promise<EtsyCredentialsRecord> {
+    const credentialsId = credentials.id;
     const existing = this.refreshInFlight.get(credentialsId);
     if (existing) {
       return existing;
     }
 
-    const refresh = this.refreshTokens(credentialsId, refreshToken).finally(() => {
+    const refresh = this.requestLimiter.run(() => this.refreshTokens(credentials)).finally(() => {
       this.refreshInFlight.delete(credentialsId);
     });
     this.refreshInFlight.set(credentialsId, refresh);
     return refresh;
   }
 
-  private async refreshTokens(
-    credentialsId: string,
-    refreshToken: string
-  ): Promise<EtsyCredentialsRecord> {
-    logDebug('AUTH', 'Refreshing tokens', { credentialsId });
-    const startTime = Date.now();
-
+  private async refreshTokens({ id, userId, shopId, refreshToken }: EtsyCredentialsRecord): Promise<EtsyCredentialsRecord> {
     const response = await fetch('https://api.etsy.com/v3/public/oauth/token', {
       method: 'POST',
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'refresh_token',
@@ -131,41 +138,67 @@ export class RealEtsyClient implements IEtsyClient {
       }),
     });
 
-    const durationMs = Date.now() - startTime;
-
     if (!response.ok) {
-      const errorText = await response.text();
-      logApiError('POST', '/public/oauth/token (refresh)', response.status, errorText, durationMs);
-      await prisma.etsyCredentials.delete({ where: { id: credentialsId } });
+      // Etsy reports an expired or revoked refresh grant as a bad request.
+      // Keep the provider response out of errors, including malformed JSON.
+      if (response.status === 400) {
+        const body = await response.json().catch((error: unknown) => {
+          if (error instanceof SyntaxError) return null;
+          throw error;
+        });
+        if (body?.error === 'invalid_grant') {
+          throw new EtsyApiError(401, 'Reconnect this Etsy account');
+        }
+      }
       throw new EtsyApiError(
         response.status,
-        'Failed to refresh Etsy tokens - please reconnect'
+        'Failed to refresh Etsy tokens',
+        this.applyRateLimit(response)
       );
     }
 
     const data = await response.json();
-    logApiResponse('POST', '/public/oauth/token (refresh)', response.status, {
-      expires_in: data.expires_in,
-      token_type: data.token_type,
-    }, durationMs);
+    if (typeof data?.access_token !== 'string' || !data.access_token
+      || typeof data.refresh_token !== 'string' || !data.refresh_token
+      || !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0) {
+      throw new EtsyApiError(502, 'Invalid Etsy refresh response');
+    }
 
-    const updated = await prisma.etsyCredentials.update({
-      where: { id: credentialsId },
-      data: {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token,
-        expiresAt: new Date(Date.now() + data.expires_in * 1000),
-      },
-    });
+    if (!data.access_token.startsWith(`${userId}.`)) {
+      throw new EtsyApiError(409, 'The refreshed Etsy account does not match');
+    }
+    try {
+      return await prisma.etsyCredentials.update({
+        where: { id, userId, shopId, refreshToken },
+        data: {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          expiresAt: new Date(Date.now() + data.expires_in * 1000),
+        },
+      });
+    } catch (error) {
+      // A disconnect, account change or concurrent refresh invalidated this read.
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P2025') {
+        throw new EtsyApiError(409, 'The connected Etsy account has changed');
+      }
+      throw error;
+    }
+  }
 
-    return updated;
+  private applyRateLimit(response: Response): number | undefined {
+    if (response.status !== 429) return undefined;
+    const seconds = Number(response.headers.get('Retry-After'));
+    const retryAfter = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : 60;
+    this.requestLimiter.applyRetryAfter(retryAfter);
+    return retryAfter;
   }
 
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    privateRead?: EtsyCredentialsRecord
   ): Promise<T> {
-    const credentials = await this.getCredentialsInternal();
+    const credentials = privateRead ?? await this.getCredentialsInternal();
     if (!credentials) {
       throw new EtsyApiError(401, 'Not connected to Etsy');
     }
@@ -173,12 +206,14 @@ export class RealEtsyClient implements IEtsyClient {
     const method = options.method || 'GET';
     const startTime = Date.now();
 
-    // Log the request
-    logApiRequest(method, endpoint, options.body ? JSON.parse(options.body as string) : undefined);
+    if (!privateRead) {
+      logApiRequest(method, endpoint, options.body ? JSON.parse(options.body as string) : undefined);
+    }
 
     return this.requestLimiter.run(async () => {
       const response = await fetch(`${ETSY_API_BASE}${endpoint}`, {
         ...options,
+        ...(privateRead && { signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
         headers: {
           // accessToken already includes userId prefix (format: userId.token)
           Authorization: `Bearer ${credentials.accessToken}`,
@@ -191,6 +226,10 @@ export class RealEtsyClient implements IEtsyClient {
       const durationMs = Date.now() - startTime;
 
       if (!response.ok) {
+        const retryAfter = this.applyRateLimit(response);
+        if (privateRead) {
+          throw new EtsyApiError(response.status, 'Etsy account read failed', retryAfter);
+        }
         const errorText = await response.text();
         let details: unknown;
         try {
@@ -205,16 +244,6 @@ export class RealEtsyClient implements IEtsyClient {
           details,
         }, durationMs);
 
-        const retryAfter = (() => {
-          if (response.status !== 429) return undefined;
-          const parsed = parseInt(response.headers.get('Retry-After') || '60', 10);
-          return Number.isFinite(parsed) && parsed > 0 ? parsed : 60;
-        })();
-
-        if (response.status === 429) {
-          this.requestLimiter.applyRetryAfter(retryAfter);
-        }
-
         throw new EtsyApiError(
           response.status,
           `Etsy API error: ${response.status}`,
@@ -226,7 +255,7 @@ export class RealEtsyClient implements IEtsyClient {
       const data = await response.json();
 
       // Log successful response
-      logApiResponse(method, endpoint, response.status, data, durationMs);
+      if (!privateRead) logApiResponse(method, endpoint, response.status, data, durationMs);
 
       return data;
     });
@@ -345,10 +374,28 @@ export class RealEtsyClient implements IEtsyClient {
     return response;
   }
 
+  private async readEvidence(shopId: string, path: string): Promise<unknown> {
+    const credentials = await this.getCredentialsInternal(shopId);
+    if (!credentials?.accessToken) throw new EtsyApiError(401, 'Not connected to Etsy');
+    if (!credentials.accessToken.startsWith(`${credentials.userId}.`)) {
+      throw new EtsyApiError(409, 'The connected Etsy account does not match');
+    }
+    return this.request(`/application/shops/${shopId}/${path}`, {}, credentials);
+  }
+
+  readonly ledger: EtsyLedgerApi = {
+    getReceipt: (shopId, receiptId) => this.readEvidence(shopId, `receipts/${receiptId}`),
+    getPayments: (shopId, receiptId) => this.readEvidence(shopId, `receipts/${receiptId}/payments`),
+    getEntries: (shopId, minCreated, maxCreated, offset) => this.readEvidence(
+      shopId,
+      `payment-account/ledger-entries?min_created=${minCreated}&max_created=${maxCreated}&limit=${ETSY_LEDGER_PAGE_SIZE}&offset=${offset}`
+    ),
+  };
+
   async getReceipts(
     minCreated?: number,
     limit = 25
-  ): Promise<{ receipts: EtsyReceipt[]; count: number }> {
+  ): Promise<{ receipts: EtsyReceipt[]; count: number; shopId: string }> {
     const credentials = await this.getCredentialsInternal();
     if (!credentials) {
       throw new EtsyApiError(401, 'Not connected to Etsy');
@@ -362,8 +409,8 @@ export class RealEtsyClient implements IEtsyClient {
     const response = await this.request<{
       results: EtsyReceipt[];
       count: number;
-    }>(url);
-    return { receipts: response.results || [], count: response.count };
+    }>(url, {}, credentials);
+    return { receipts: response.results || [], count: response.count, shopId: String(credentials.shopId) };
   }
 
   async getPaymentsForReceipt(receiptId: number): Promise<EtsyPayment[]> {
@@ -376,7 +423,7 @@ export class RealEtsyClient implements IEtsyClient {
       results: EtsyPayment[];
       count: number;
     }>(
-      `/application/shops/${credentials.shopId}/receipts/${receiptId}/payments`
+      `/application/shops/${credentials.shopId}/receipts/${receiptId}/payments`, {}, credentials
     );
     return response.results ?? [];
   }

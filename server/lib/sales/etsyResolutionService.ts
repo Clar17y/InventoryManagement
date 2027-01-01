@@ -427,6 +427,12 @@ function writeData(data: EtsySaleResolutionWrite, appliedAt: Date): Prisma.SaleU
     etsyFeeReconciledAt: data.reconciledAt === 'now' ? appliedAt : null,
     etsyStatementImportId: data.statementImportId,
     etsyManualResolutionNote: data.manualResolutionNote,
+    // An explicit operator resolution supersedes any queued receipt association.
+    etsyLedgerShopId: null,
+    etsyLedgerNextCheckAt: null,
+    etsyLedgerAttempts: 0,
+    etsyLedgerNote: null,
+    ...(data.saleChannel !== 'etsy' && { vatOnSellerFees: null }),
   }
 }
 

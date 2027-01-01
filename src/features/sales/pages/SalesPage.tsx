@@ -18,6 +18,7 @@ import {
   type SalesVerificationFilter,
   type PostageTier,
 } from '../../../lib/api'
+import { useLedgerRefresh } from '../hooks/useLedgerRefresh'
 import SalesListView from '../components/SalesListView'
 import SalesRecordView from '../components/SalesRecordView'
 import EtsySaleResolutionModal from '../components/EtsySaleResolutionModal'
@@ -151,10 +152,22 @@ export default function Sales() {
   const [lotsLoading, setLotsLoading] = useState(false)
   const [overrides, setOverrides] = useState<Record<string, LotOverride[]>>({})
 
-  const loadData = () => {
-    listState.retry()
-    summaryState.retry()
-  }
+  const { retry: retryList } = listState
+  const { retry: retrySummary } = summaryState
+  const loadData = useCallback(() => {
+    retryList()
+    retrySummary()
+  }, [retryList, retrySummary])
+  const ledger = useLedgerRefresh({
+    sales: saleList,
+    enabled: viewMode === 'list' && !resolutionSale,
+    loading: listState.isInitialLoading || listState.isUpdating || summaryState.isInitialLoading || summaryState.isUpdating,
+    refreshSales: loadData,
+    feeSummaryRefresh,
+  })
+  const refreshFailed = listState.error ?? summaryState.error
+  const queued = saleList.some(sale => sale.id === expandedId && ledger.retryState(sale) === 'queued')
+
   // Load postage tiers on mount and set default cost
   useEffect(() => {
     settings.getPostageTiers().then((tiers) => {
@@ -514,8 +527,8 @@ export default function Sales() {
       saleList={saleList}
       pagination={pagination}
       isUpdating={listState.isUpdating}
-      listError={listState.error ?? error}
-      onRetry={listState.retry}
+      listError={refreshFailed && queued ? 'Fee check queued, but Sales could not be refreshed.' : refreshFailed ?? error}
+      onRetry={loadData}
       showEtsyOrdersPanel={showEtsyOrdersPanel}
       setShowEtsyOrdersPanel={setShowEtsyOrdersPanel}
       showSummary={showSummary}
@@ -538,7 +551,9 @@ export default function Sales() {
       setViewMode={setViewMode}
       onResolveSale={setResolutionSale}
       registerFeeSummaryRefresh={registerFeeSummaryRefresh}
-      loadData={loadData}
+      onRetryLedger={ledger.retry}
+      ledgerRetryState={ledger.retryState}
+      loadData={ledger.refresh}
       onPageChange={setPage}
       onPageSizeChange={setPageSize}
     />

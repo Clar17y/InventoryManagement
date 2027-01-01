@@ -58,16 +58,17 @@ describe('Analytics', () => {
       feeBreakdown: {
         transaction: 1,
         processing: 1,
-        regulatory: 0,
-        listing: 0,
-        postage: 0,
-        stock: 0,
-        packaging: 0,
+        regulatory: 0.12,
+        listing: 0.15,
+        postage: 3,
+        stock: 10,
+        packaging: 1,
         offsiteAds: 4.8,
         offsiteAdsVat: 0.96,
+        vatOnSellerFees: 0.52,
       },
       marginByHamper: [],
-    } as any)
+    })
     mockAnalyticsSales.mockResolvedValue({
       volumeTrend: [{ date: '2024-01-01', count: 1, revenue: 20 }],
       bestSellers: [],
@@ -85,12 +86,12 @@ describe('Analytics', () => {
     })
   })
 
-  it('warns about unverified Etsy sales and shows Offsite fee breakdown', async () => {
+  it('warns about unverified Etsy sales and shows seller VAT separately from Offsite Ads VAT', async () => {
     const user = userEvent.setup()
     render(<Analytics />)
 
     await waitFor(() => {
-      expect(screen.getByText('3 Etsy sales in this period still need statement verification')).toBeInTheDocument()
+      expect(screen.getByText('Fees for 3 Etsy sales in this period are still unverified. Open Sales to check the status.')).toBeInTheDocument()
     })
 
     await user.click(screen.getByRole('button', { name: 'Profit' }))
@@ -100,6 +101,7 @@ describe('Analytics', () => {
       expect(screen.getByText('VAT on Offsite Ads')).toBeInTheDocument()
       expect(screen.getByText('£4.80')).toBeInTheDocument()
       expect(screen.getByText('£0.96')).toBeInTheDocument()
+      expect(screen.getByText('VAT on seller fees').parentElement?.parentElement).toHaveTextContent('£0.52')
     })
   })
 })

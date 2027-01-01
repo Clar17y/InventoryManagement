@@ -87,6 +87,12 @@ describe('analytics API', () => {
       marginByHamper: [{ name: 'Hamper', revenue: 100, profit: 40, marginPercent: 40 }],
     }
 
+    it('preserves seller VAT and accepts older responses without it', () => {
+      expect(analyticsProfitResponseSchema.parse(sample)).toEqual(sample)
+      const feeBreakdown = { ...sample.feeBreakdown, vatOnSellerFees: 0.4 }
+      expect(analyticsProfitResponseSchema.parse({ ...sample, feeBreakdown }).feeBreakdown).toEqual(feeBreakdown)
+    })
+
     it('calls requestWithSchema with correct endpoint and schema', async () => {
       mockRequestWithSchema.mockResolvedValue(sample)
 

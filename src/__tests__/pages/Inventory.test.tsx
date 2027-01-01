@@ -7,7 +7,9 @@ import { render } from '../utils/test-utils';
 vi.stubGlobal('confirm', vi.fn(() => true));
 
 vi.mock('../../lib/api', () => ({
+  categories: { list: vi.fn().mockResolvedValue([]) },
   inventory: {
+    addReceipt: vi.fn(),
     list: vi.fn(),
     lots: vi.fn(),
     lowStock: vi.fn(),
@@ -289,6 +291,31 @@ describe('Inventory', () => {
     render(<Inventory />);
     await screen.findByText('Dark Chocolate');
     expect(screen.getByRole('button', { name: /add stock/i })).toBeInTheDocument();
+  });
+
+  it.each([false, true])('confirms the reviewed receipt after closing the form (replay %s)', async alreadyImported => {
+    const user = userEvent.setup();
+    mockProductsPage.mockResolvedValue({
+      items: [{ ...sampleProducts[0]!, barcode: null, id: 'cl12345678901234567890123' }],
+      pagination: { page: 1, pageSize: 25, totalItems: 1, totalPages: 1 },
+    });
+    vi.mocked(inventory.addReceipt).mockResolvedValueOnce({ added: 1, alreadyImported });
+    render(<Inventory />);
+    await user.click(await screen.findByRole('button', { name: 'Add Stock' }));
+    await user.click(screen.getByRole('button', { name: 'Scan receipt' }));
+    await user.click(screen.getByLabelText('Paste or edit receipt text'));
+    await user.paste('Dark Chocolate 2 x 1.50 3.00\nTOTAL 3.00');
+    await user.click(screen.getByRole('button', { name: 'Review items' }));
+    const save = await screen.findByRole('button', { name: 'Add 1 receipt line to stock · £3.00' });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    const message = alreadyImported ? /No extra stock was added/ : /Saved 1 receipt line for £3.00/;
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: 'Scan receipt' })).toBeNull();
+    expect(inventory.addReceipt).toHaveBeenCalledTimes(1);
+    expect(mockInventoryList.mock.calls.length).toBeGreaterThan(1);
+    await user.click(screen.getByRole('button', { name: 'Dismiss receipt confirmation' }));
+    expect(screen.queryByText(message)).toBeNull();
   });
 
   it('shows summary counts', async () => {

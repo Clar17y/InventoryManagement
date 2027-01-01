@@ -1,22 +1,16 @@
 import type { EtsyPayment, EtsyMoney } from '../types'
 import type { NormalizedOrderEvidence } from './types'
 
-export type PaymentNormalizationStatus = 'PENDING' | 'PAYMENT_SYNCED' | 'MANUAL_REVIEW'
+export type PaymentNormalizationStatus = 'PENDING' | 'MANUAL_REVIEW'
 
 export interface NormalizedReceiptPayments {
   receiptId: string
   evidence: NormalizedOrderEvidence
   status: PaymentNormalizationStatus
-  canApplyCanonicalFees: boolean
-  paymentCount: number
   reason?: string
 }
 
 const PAYMENT_SOURCE = 'ETSY_PAYMENT_API' as const
-
-export function isPaymentFeeValidationEnabled(): boolean {
-  return process.env.ETSY_PAYMENT_FEES_VALIDATED === 'true'
-}
 
 function emptyEvidence(receiptId: string): NormalizedOrderEvidence {
   return {
@@ -30,10 +24,6 @@ function emptyEvidence(receiptId: string): NormalizedOrderEvidence {
     paymentNetPence: null,
     source: PAYMENT_SOURCE,
   }
-}
-
-function safeReceiptId(receiptId: string | number): string {
-  return String(receiptId)
 }
 
 function moneyPence(value: unknown, label: string): number {
@@ -93,15 +83,12 @@ function hasNonZeroAdjustment(payment: EtsyPayment): boolean {
 
 function manualResult(
   receiptId: string,
-  paymentCount: number,
   reason: string,
 ): NormalizedReceiptPayments {
   return {
     receiptId,
     evidence: emptyEvidence(receiptId),
     status: 'MANUAL_REVIEW',
-    canApplyCanonicalFees: false,
-    paymentCount,
     reason,
   }
 }
@@ -111,16 +98,13 @@ export function normalizeReceiptPayments(
   receiptIdInput: string | number,
   payments: readonly EtsyPayment[],
 ): NormalizedReceiptPayments {
-  const receiptId = safeReceiptId(receiptIdInput)
-  const canApplyCanonicalFees = isPaymentFeeValidationEnabled()
+  const receiptId = String(receiptIdInput)
 
   if (payments.length === 0) {
     return {
       receiptId,
       evidence: emptyEvidence(receiptId),
       status: 'PENDING',
-      canApplyCanonicalFees: false,
-      paymentCount: 0,
       reason: 'No Payment record returned',
     }
   }
@@ -130,22 +114,22 @@ export function normalizeReceiptPayments(
   try {
     for (const payment of payments) {
       if (!Number.isSafeInteger(payment.payment_id) || payment.receipt_id !== expectedReceiptId) {
-        return manualResult(receiptId, payments.length, 'Payment receipt ID does not match the requested receipt')
+        return manualResult(receiptId, 'Payment receipt ID does not match the requested receipt')
       }
       for (const currency of paymentCurrencies(payment)) currencies.add(currency)
       if (hasNonZeroAdjustment(payment)) {
-        return manualResult(receiptId, payments.length, 'Payment adjustment values require manual review')
+        return manualResult(receiptId, 'Payment adjustment values require manual review')
       }
     }
   } catch (error) {
-    return manualResult(receiptId, payments.length, error instanceof Error ? error.message : 'Invalid Payment money value')
+    return manualResult(receiptId, error instanceof Error ? error.message : 'Invalid Payment money value')
   }
 
   if (currencies.size !== 1 || !currencies.has('GBP')) {
     const reason = currencies.size > 1
       ? 'Payment records contain mixed currencies'
       : 'Payment records use an unsupported currency'
-    return manualResult(receiptId, payments.length, reason)
+    return manualResult(receiptId, reason)
   }
 
   try {
@@ -155,13 +139,10 @@ export function normalizeReceiptPayments(
     const grossPence = sumPence(gross, 'Payment gross')
     const feesPence = sumPence(fees, 'Payment fees')
     const netPence = sumPence(net, 'Payment net')
-    // Gross less fees must equal net within the documented one-penny rounding
-    // tolerance. An aggregate that fails this is not trustworthy evidence, so it
-    // never reaches the canonical fee write.
+    // Only report a processing total that reconciles within one penny.
     if (Math.abs(grossPence - feesPence - netPence) > 1) {
       return manualResult(
         receiptId,
-        payments.length,
         'Payment gross, fees, and net do not reconcile within one penny',
       )
     }
@@ -179,14 +160,12 @@ export function normalizeReceiptPayments(
     return {
       receiptId,
       evidence,
-      status: canApplyCanonicalFees ? 'PAYMENT_SYNCED' : 'PENDING',
-      canApplyCanonicalFees,
-      paymentCount: payments.length,
-      ...(canApplyCanonicalFees
-        ? {}
-        : { reason: 'Payment aggregate validation gate is disabled' }),
+      // amount_fees covers processing only. It must never replace total
+      // seller fees, even if an older deployment enabled the validation flag.
+      status: 'PENDING',
+      reason: 'Payment processing checked. The itemised ledger is needed to verify seller fees.',
     }
   } catch (error) {
-    return manualResult(receiptId, payments.length, error instanceof Error ? error.message : 'Invalid Payment money value')
+    return manualResult(receiptId, error instanceof Error ? error.message : 'Invalid Payment money value')
   }
 }

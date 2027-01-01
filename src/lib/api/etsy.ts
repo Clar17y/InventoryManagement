@@ -64,6 +64,7 @@ import {
 } from '#contracts/routes/etsySync'
 import {
   etsyFeeReconciliationSummaryResponseSchema,
+  etsyLedgerRetryResponseSchema,
   etsyPaymentFeeApplyResponseSchema,
   etsyPaymentFeePreviewResponseSchema,
   etsyStatementFeeApplyResponseSchema,
@@ -199,6 +200,11 @@ export const etsy = {
 
   getFeeReconciliationSummary: () =>
     requestWithSchema('/etsy/fees/reconciliation-summary', etsyFeeReconciliationSummaryResponseSchema),
+  retryLedgerSale: (saleId: string) =>
+    requestWithSchema('/etsy/fees/reconcile/ledger', etsyLedgerRetryResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify({ saleId }),
+    }),
   previewPaymentFees: (data: EtsyPaymentFeePreviewBody = {}) =>
     requestWithSchema('/etsy/fees/reconcile/payments/preview', etsyPaymentFeePreviewResponseSchema, {
       method: 'POST',

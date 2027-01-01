@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { render } from '../utils/test-utils';
 
@@ -26,6 +26,7 @@ vi.mock('../../lib/api', () => ({
     getPendingOrders: vi.fn(),
     importOrder: vi.fn(),
     getFeeReconciliationSummary: vi.fn(),
+    retryLedgerSale: vi.fn(),
   },
   settings: {
     getPostageTiers: vi.fn(),
@@ -251,10 +252,10 @@ describe('Sales', () => {
       });
     });
 
-    it('has Etsy Sync button', async () => {
+    it('labels the Etsy order import action clearly', async () => {
       render(<Sales />);
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: /etsy sync/i })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /import etsy orders/i })).toBeInTheDocument();
       });
     });
 
@@ -303,6 +304,7 @@ describe('Sales', () => {
       expect(screen.getByRole('option', { name: 'Not applicable' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'Pending' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'Payment synced' })).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'Verified by Etsy ledger' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'Statement verified' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'Manually verified' })).toBeInTheDocument();
       expect(screen.getByRole('option', { name: 'Manual review' })).toBeInTheDocument();
@@ -601,8 +603,8 @@ describe('Sales', () => {
         } });
       render(<Sales />);
 
-      await user.click(await screen.findByRole('button', { name: /etsy sync/i }));
-      expect(await screen.findByText('1 Etsy sales need statement verification')).toBeInTheDocument();
+      await user.click(await screen.findByRole('button', { name: /import etsy orders/i }));
+      expect(await screen.findByText('Awaiting verification: 1')).toBeInTheDocument();
       await user.click(screen.getByText(/Chocolate Lovers/));
       await user.click(screen.getByRole('button', { name: 'Resolve Etsy sale' }));
       await user.click(screen.getByRole('radio', { name: 'This was not an Etsy sale' }));
@@ -610,7 +612,7 @@ describe('Sales', () => {
       await screen.findByText('Preview ready');
       await user.click(screen.getByRole('button', { name: 'Confirm resolution' }));
 
-      expect(await screen.findByText('0 Etsy sales need statement verification')).toBeInTheDocument();
+      expect(await screen.findByText('Awaiting verification: 0')).toBeInTheDocument();
       const reconciliationPanel = screen.getByRole('heading', { name: 'Etsy fee reconciliation' }).closest('section');
       expect(reconciliationPanel).not.toBeNull();
       expect(within(reconciliationPanel!).getByText('Pending').parentElement).toHaveTextContent('0');
@@ -713,6 +715,153 @@ describe('Sales', () => {
     });
   });
 
+  describe('automatic Etsy fee checks', () => {
+    const due = saleWithFeeEvidence({ etsyLedgerNextCheckAt: '2025-01-01T00:00:00Z' });
+    const verified = saleWithFeeEvidence({
+      etsyFeeReconciliationStatus: 'LEDGER_VERIFIED', etsyFeeReconciliationSource: 'ETSY_LEDGER',
+    });
+
+    it('sends the ledger filter to both requests and locks verified sales', async () => {
+      mockSalesList.mockResolvedValue(listResponse([verified]));
+      render(<Sales />);
+      const filter = await screen.findByLabelText('Verification status');
+      fireEvent.change(filter, { target: { value: 'LEDGER_VERIFIED' } });
+      await waitFor(() => {
+        for (const request of [mockSalesList, mockSalesSummary]) {
+          expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ verificationStatus: 'LEDGER_VERIFIED' }), expect.anything());
+        }
+      });
+      fireEvent.click(screen.getByText(/Chocolate Lovers/));
+      expect(screen.getByText('Status: Verified by Etsy ledger')).toBeVisible();
+      expect(screen.queryByRole('button', { name: /Check again|Resolve Etsy sale/ })).toBeNull();
+    });
+
+    it('queues once across rapid clicks and collapse, then distinguishes a failed refresh', async () => {
+      const queue = deferred<{ queued: true }>();
+      vi.mocked(etsy.retryLedgerSale).mockReturnValueOnce(queue.promise);
+      mockSalesList.mockResolvedValueOnce(listResponse([due])).mockRejectedValueOnce(new Error('Offline'));
+      render(<Sales />);
+      expect(await screen.findByText('Automatic fee check pending')).toBeVisible();
+      fireEvent.click(screen.getByText(/Chocolate Lovers/));
+      const retry = screen.getByRole('button', { name: 'Check again' });
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+      fireEvent.click(screen.getByRole('button', { name: /Chocolate Lovers/ }));
+      fireEvent.click(screen.getByText(/Chocolate Lovers/));
+      expect(screen.getByRole('button', { name: 'Queuing…' })).toBeDisabled();
+      await act(async () => queue.resolve({ queued: true }));
+      expect(await screen.findByText('Fee check queued, but Sales could not be refreshed.')).toBeVisible();
+      expect(etsy.retryLedgerSale).toHaveBeenCalledTimes(1);
+      expect(etsy.retryLedgerSale).toHaveBeenCalledWith('sale-1');
+      expect(sales.create).not.toHaveBeenCalled();
+      expect(mockSalesSummary).toHaveBeenCalledTimes(2);
+    });
+
+    it('clears the queued message once the sale has a new check outcome', async () => {
+      const updated = deferred<ReturnType<typeof listResponse>>();
+      mockSalesList.mockResolvedValueOnce(listResponse([{ ...due, updatedAt: '2026-01-01T00:00:00Z' }]))
+        .mockReturnValueOnce(updated.promise);
+      vi.mocked(etsy.retryLedgerSale).mockResolvedValueOnce({ queued: true });
+      render(<Sales />);
+      fireEvent.click(await screen.findByText('Automatic fee check pending'));
+      fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+      expect(await screen.findByText('Fee check queued.')).toBeVisible();
+      await act(async () => updated.resolve(listResponse([{
+        ...due, updatedAt: '2026-01-01T00:02:00Z', etsyLedgerNextCheckAt: null,
+        etsyFeeReconciliationStatus: 'MANUAL_REVIEW', etsyFeeReconciliationSource: 'ETSY_LEDGER',
+        etsyLedgerNote: 'Check the Etsy statement.',
+      }])));
+      expect(screen.getByText('Check the Etsy statement.')).toBeVisible();
+      expect(screen.queryByText('Fee check queued.')).toBeNull();
+    });
+
+    it('allows another attempt after failure and reloads a sale the server says has changed', async () => {
+      vi.mocked(etsy.retryLedgerSale).mockRejectedValueOnce(new Error('Offline')).mockRejectedValueOnce({ status: 409 });
+      mockSalesList.mockResolvedValueOnce(listResponse([saleWithFeeEvidence({
+        etsyFeeReconciliationStatus: 'MANUAL_REVIEW', etsyFeeReconciliationSource: 'ETSY_LEDGER',
+      })])).mockResolvedValueOnce(listResponse([verified]));
+      render(<Sales />);
+      expect(await screen.findByText('Fees need attention')).toBeVisible();
+      fireEvent.click(screen.getByText(/Chocolate Lovers/));
+      fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+      expect(await screen.findByText(/Could not queue/)).toBeVisible();
+      expect(mockSalesList).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+      expect(await screen.findByText('Status: Verified by Etsy ledger')).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull();
+      expect(screen.queryByText('Fee check queued.')).toBeNull();
+    });
+
+    it('waits for both filtered requests and the open panel before refreshing again', async () => {
+      mockSalesList.mockResolvedValue(listResponse([due]));
+      mockEtsyGetStatus.mockResolvedValue({ connected: true, shopId: 'shop-1' });
+      vi.mocked(etsy.getPendingOrders).mockResolvedValue({ orders: [] });
+      vi.useFakeTimers();
+      try {
+        render(<Sales />);
+        await act(async () => {});
+        fireEvent.change(screen.getByLabelText('Verification status'), { target: { value: 'PENDING' } });
+        fireEvent.click(screen.getByRole('button', { name: /Import Etsy orders/ }));
+        await act(async () => {});
+        const page = deferred<ReturnType<typeof listResponse>>();
+        const counts = deferred<Awaited<ReturnType<typeof etsy.getFeeReconciliationSummary>>>();
+        mockSalesList.mockReturnValueOnce(page.promise).mockResolvedValueOnce(listResponse([]));
+        mockEtsyFeeSummary.mockReturnValueOnce(counts.promise);
+        const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        await advance(5000);
+        expect(mockSalesList).toHaveBeenCalledTimes(3);
+        await advance(20000);
+        expect(mockSalesSummary).toHaveBeenCalledTimes(3);
+        await act(async () => page.resolve(listResponse([due])));
+        await advance(10000);
+        expect(mockEtsyFeeSummary).toHaveBeenCalledTimes(2);
+        await act(async () => counts.resolve({ counts: {
+          PENDING: 1, PAYMENT_SYNCED: 0, NOT_APPLICABLE: 0, MANUALLY_VERIFIED: 0, MANUAL_REVIEW: 0, STATEMENT_VERIFIED: 0,
+        } }));
+        await advance(5000);
+        await advance(60000);
+        expect(mockSalesList).toHaveBeenCalledTimes(4);
+        expect(mockEtsyFeeSummary).toHaveBeenCalledTimes(3);
+        for (const request of [mockSalesList, mockSalesSummary]) {
+          expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ verificationStatus: 'PENDING' }), expect.anything());
+        }
+        expect(screen.getByLabelText('Verification status')).toHaveValue('PENDING');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('sleeps through a future recheck, bounds repeated due reads and stops on unmount', async () => {
+      vi.useFakeTimers();
+      try {
+        const day = 86_400_000;
+        mockSalesList.mockResolvedValue(listResponse([{ ...verified, etsyLedgerNextCheckAt: new Date(Date.now() + 30 * day).toISOString() }]));
+        const { unmount } = render(<Sales />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(30 * day); });
+        expect(mockSalesList).toHaveBeenCalledTimes(1);
+        const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        for (const delay of [5, 5, 10, 20, 40, 60, 90, 120]) await advance(delay * 1000);
+        expect(mockSalesList).toHaveBeenCalledTimes(9);
+        // Larger rate-limited batches can finish long after the first 30 seconds.
+        for (let index = 0; index < 4; index++) await advance(120_000);
+        expect(mockSalesList).toHaveBeenCalledTimes(13);
+        await advance(day);
+        expect(mockSalesList).toHaveBeenCalledTimes(13);
+        mockSalesList.mockResolvedValue(listResponse([{ ...due, id: 'another-sale' }]));
+        fireEvent.change(screen.getByLabelText('Verification status'), { target: { value: 'PENDING' } });
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(mockSalesList).toHaveBeenCalledTimes(15);
+        unmount();
+        await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+        expect(mockSalesList).toHaveBeenCalledTimes(15);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('summary toggle', () => {
     it('has summary toggle button', async () => {
       render(<Sales />);
@@ -737,7 +886,7 @@ describe('Sales', () => {
       });
     });
 
-    it('warns when Etsy sales still need statement verification', async () => {
+    it('includes automatic checks in the unverified total', async () => {
       const user = userEvent.setup();
       mockSalesSummary.mockResolvedValue({ ...sampleSummary, unverifiedEtsySales: 12 });
       render(<Sales />);
@@ -747,7 +896,14 @@ describe('Sales', () => {
       });
       await user.click(screen.getByTitle('Toggle summary'));
 
-      expect(screen.getByText('12 Etsy sales in this period still need statement verification')).toBeInTheDocument();
+      expect(screen.getByText(/12 Etsy sales await fee verification/)).toHaveTextContent('New imports are checked automatically');
+      await user.click(screen.getByRole('button', { name: 'Show outstanding checks' }));
+      expect(screen.getByLabelText('Verification status')).toHaveValue('needs_verification');
+      await waitFor(() => expect(mockSalesList).toHaveBeenCalledWith(
+        expect.objectContaining({ verificationStatus: 'needs_verification', page: 1 }), expect.anything()
+      ));
+      await user.click(screen.getByRole('button', { name: 'Clear verification filter' }));
+      expect(screen.getByLabelText('Verification status')).toHaveValue('');
     });
   });
 

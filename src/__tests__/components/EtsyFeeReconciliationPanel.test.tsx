@@ -157,18 +157,32 @@ describe('EtsyFeeReconciliationPanel', () => {
     mockApplyStatement.mockResolvedValue({ ...statementPreview, applied: true, duplicate: false, statementImportId: 'import-1' })
   })
 
-  it('instructs operators to upload the original Etsy CSV as downloaded', () => {
+  it('instructs operators to upload the original Etsy CSV as downloaded', async () => {
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await screen.findByText('Awaiting verification: 2,411')
 
-    expect(screen.getByText(/Upload the original Etsy statement CSV as downloaded\. Do not resave or sanitize it\./i)).toBeInTheDocument()
+    expect(screen.getByText(/Upload the original Etsy statement CSV as downloaded\. Do not resave or sanitise it\./i)).toBeInTheDocument()
   })
 
   it('shows manually verified counts without including them in the unresolved total', async () => {
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
 
-    expect(await screen.findByText('2,411 Etsy sales need statement verification')).toBeInTheDocument()
+    expect(await screen.findByText('Awaiting verification: 2,411')).toBeInTheDocument()
     expect(screen.getByText('Manually verified')).toBeInTheDocument()
     expect(screen.getByText('17')).toBeInTheDocument()
+    expect(screen.getByText('Verified by Etsy ledger').parentElement).toHaveTextContent('0')
+  })
+
+  it('leads with automatic checks and counts only unresolved sales', async () => {
+    mockSummary.mockResolvedValueOnce({ counts: { ...summary.counts, LEDGER_VERIFIED: 84, MANUAL_REVIEW: 2, PAYMENT_SYNCED: 3 } })
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    expect(await screen.findByText('Awaiting verification: 2,416')).toBeVisible()
+    expect(screen.getByText('Verified by Etsy ledger').parentElement).toHaveTextContent('84')
+    const guidance = screen.getByText(/check new imports automatically/)
+    expect(guidance).toHaveTextContent('24 hours')
+    expect(guidance).toHaveTextContent('late dispatch, payment or charge')
+    expect(screen.getByText(/filter Sales by/)).toHaveTextContent('Manual review')
+    expect(screen.getByText('Optional payment processing check').closest('details')).not.toHaveAttribute('open')
   })
 
   it('clarifies observe-only Payment results and hides canonical apply', async () => {
@@ -176,89 +190,31 @@ describe('EtsyFeeReconciliationPanel', () => {
     mockPreviewPayment.mockResolvedValueOnce(observeOnlyPaymentPreview)
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
 
-    expect(await screen.findByText('2,411 Etsy sales need statement verification')).toBeInTheDocument()
+    expect(await screen.findByText('Awaiting verification: 2,411')).toBeInTheDocument()
 
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
 
     await waitFor(() => {
       expect(mockPreviewPayment).toHaveBeenCalledWith({ limit: 25 })
-      expect(screen.getByText('Local receipts 25')).toBeInTheDocument()
-      expect(screen.getByText('Validated aggregates 0')).toBeInTheDocument()
+      expect(screen.getByText('Processing totals found for 0 of 25 orders.')).toBeVisible()
       expect(screen.getByText('Payment totals cannot verify Offsite Ads attribution.')).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Apply payment fee changes' })).not.toBeInTheDocument()
     })
   })
 
-  it('shows Payment apply only for an enabled gate and a current preview fingerprint', async () => {
+  it.each([
+    [paymentPreview, 'Processing totals found for 1 of 1 orders.'],
+    [paymentPreviewWithNoValidatedAggregates, 'Processing totals found for 0 of 25 orders.'],
+  ] as const)('never offers to apply processing totals even if an old server enables it (%s)', async (preview, result) => {
     const user = userEvent.setup()
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true })
+    mockPreviewPayment.mockResolvedValueOnce({ ...preview, canApplyCanonicalFees: true })
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
-
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-
-    const applyButton = await screen.findByRole('button', { name: 'Apply payment fee changes' })
-    expect(applyButton).toBeEnabled()
-
-    await user.click(applyButton)
-
-    await waitFor(() => {
-      expect(screen.queryByRole('button', { name: 'Apply payment fee changes' })).not.toBeInTheDocument()
-    })
-  })
-
-  it('does not claim Payment totals are ready when no aggregate is validated', async () => {
-    const user = userEvent.setup()
-    mockPreviewPayment.mockResolvedValueOnce(paymentPreviewWithNoValidatedAggregates)
-    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
-
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-
-    await waitFor(() => {
-      expect(screen.getByText(/Observe-only: Payment totals were checked/i)).toBeInTheDocument()
-      expect(screen.queryByText('Validated Payment totals are ready to apply to canonical fees.')).not.toBeInTheDocument()
-      expect(screen.queryByRole('button', { name: 'Apply payment fee changes' })).not.toBeInTheDocument()
-    })
-  })
-
-  it('disables Payment apply when an enabled preview has no current fingerprint', async () => {
-    const user = userEvent.setup()
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true, fingerprint: '' })
-    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
-
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-
-    expect(await screen.findByRole('button', { name: 'Apply payment fee changes' })).toBeDisabled()
-  })
-
-  it('keeps Payment apply disabled while the apply request is in flight', async () => {
-    const user = userEvent.setup()
-    const applyRequest = deferred<Awaited<ReturnType<typeof etsy.applyPaymentFees>>>()
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true })
-    mockApplyPayment.mockReturnValueOnce(applyRequest.promise)
-    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
-
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-    await user.click(await screen.findByRole('button', { name: 'Apply payment fee changes' }))
-
-    expect(screen.getByRole('button', { name: 'Applying…' })).toBeDisabled()
-
-    applyRequest.resolve({ ...paymentPreview, canApplyCanonicalFees: true, applied: true, duplicate: false, statementImportId: null })
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Apply payment fee changes' })).not.toBeInTheDocument())
-  })
-
-  it('clears a stale Payment preview and requires re-preview', async () => {
-    const user = userEvent.setup()
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true })
-    mockApplyPayment.mockRejectedValueOnce(new ApiError('Preview is stale', 409, null))
-    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
-
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-    await user.click(await screen.findByRole('button', { name: 'Apply payment fee changes' }))
-
-    await waitFor(() => {
-      expect(screen.getByText('Preview is stale')).toBeInTheDocument()
-      expect(screen.queryByRole('button', { name: 'Apply payment fee changes' })).not.toBeInTheDocument()
-    })
+    expect(await screen.findByText(result)).toBeVisible()
+    expect(screen.queryByText(/apply payment|ready to apply|fee delta|margin delta/i)).toBeNull()
+    expect(mockApplyPayment).not.toHaveBeenCalled()
   })
 
   it('keeps Payment and statement actions loading independently', async () => {
@@ -274,6 +230,7 @@ describe('EtsyFeeReconciliationPanel', () => {
     await user.type(monthInput, '2025-07')
     await user.upload(fileInput, new File(['sanitized,csv'], 'statement.csv', { type: 'text/csv' }))
 
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
     await user.click(screen.getByRole('button', { name: 'Preview statement' }))
 
@@ -285,7 +242,7 @@ describe('EtsyFeeReconciliationPanel', () => {
     expect(screen.getByRole('button', { name: 'Checking…' })).toBeDisabled()
 
     paymentRequest.resolve({ ...paymentPreview, canApplyCanonicalFees: true })
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply payment fee changes' })).toBeEnabled())
+    expect(await screen.findByText(/Processing totals found/)).toBeVisible()
   })
 
   it('keeps Payment and statement errors visible independently', async () => {
@@ -298,6 +255,7 @@ describe('EtsyFeeReconciliationPanel', () => {
     const fileInput = screen.getByLabelText('Statement CSV file')
     await user.type(monthInput, '2025-07')
     await user.upload(fileInput, new File(['sanitized,csv'], 'statement.csv', { type: 'text/csv' }))
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
     await user.click(screen.getByRole('button', { name: 'Preview statement' }))
 
@@ -311,10 +269,11 @@ describe('EtsyFeeReconciliationPanel', () => {
     const user = userEvent.setup()
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
 
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
 
-    expect(await screen.findByText(/observe-only/i)).toBeInTheDocument()
-    expect(screen.getByText(/profit was not changed/i)).toBeInTheDocument()
+    expect(await screen.findByText('Fees and profit are unchanged.')).toBeVisible()
+    expect(screen.getByText(/cannot verify or update total Etsy fees/)).toBeVisible()
   })
 
   it('previews and applies a statement using the selected file, month, fingerprint, and revision confirmation', async () => {
@@ -357,6 +316,85 @@ describe('EtsyFeeReconciliationPanel', () => {
       })
       expect(onImportComplete).toHaveBeenCalled()
     })
+  })
+
+  it('requires a second preview and explicit consent before changing a ledger-verified charge', async () => {
+    const user = userEvent.setup()
+    mockPreviewStatement.mockRejectedValueOnce(new ApiError('This order has a different verified fee', 409, null))
+      .mockResolvedValueOnce({
+        ...statementPreview,
+        changes: statementPreview.changes.map(change => ({
+          ...change, oldStatus: 'LEDGER_VERIFIED' as const, outcome: 'changed' as const, feeDelta: -3,
+        })),
+      })
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await user.type(screen.getByLabelText('Statement month'), '2025-07')
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['sale only'], 'test.csv', { type: 'text/csv' }))
+    const preview = screen.getByRole('button', { name: 'Preview statement' })
+    const apply = screen.getByRole('button', { name: 'Apply statement changes' })
+    await user.click(preview)
+    expect(await screen.findByText(/different verified fee/)).toBeVisible()
+    const confirm = screen.getByRole('checkbox', { name: /confirm statement revision/i })
+    expect(apply).toBeDisabled()
+    await user.click(confirm)
+    expect(apply).toBeDisabled()
+    await user.click(preview)
+    await waitFor(() => expect(apply).toBeEnabled())
+    expect(mockPreviewStatement).toHaveBeenLastCalledWith(expect.objectContaining({ allowStatementRevision: true }))
+    await user.click(confirm)
+    expect(apply).toBeDisabled()
+    expect(mockApplyStatement).not.toHaveBeenCalled()
+  })
+
+  const prerequisiteError = () => new ApiError('Import the statement containing the original charge first', 409, {
+    code: 'STATEMENT_PREREQUISITE_REQUIRED',
+  })
+
+  it('asks for the original statement without offering a revision, then recovers with another file', async () => {
+    const user = userEvent.setup()
+    mockPreviewStatement.mockRejectedValueOnce(prerequisiteError())
+      .mockResolvedValueOnce(statementPreviewWithoutRevision)
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await user.type(screen.getByLabelText('Statement month'), '2025-08')
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['credit'], 'credit.csv', { type: 'text/csv' }))
+    await user.click(screen.getByRole('button', { name: 'Preview statement' }))
+
+    expect(await screen.findByText(/original charge first/)).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: /confirm statement revision/i })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeDisabled()
+
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }))
+    expect(screen.queryByText(/original charge first/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Preview statement' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeEnabled())
+    expect(mockPreviewStatement.mock.lastCall?.[0]).not.toHaveProperty('allowStatementRevision')
+  })
+
+  it.each(['preview', 'apply'] as const)('drops earlier consent and the saved preview when %s needs the original statement', async action => {
+    const user = userEvent.setup()
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await user.type(screen.getByLabelText('Statement month'), '2025-08')
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['credit'], 'credit.csv', { type: 'text/csv' }))
+    const preview = screen.getByRole('button', { name: 'Preview statement' })
+    const apply = screen.getByRole('button', { name: 'Apply statement changes' })
+    await user.click(preview)
+    await user.click(await screen.findByRole('checkbox', { name: /confirm statement revision/i }))
+    await waitFor(() => expect(apply).toBeEnabled())
+
+    if (action === 'preview') mockPreviewStatement.mockRejectedValueOnce(prerequisiteError())
+    else mockApplyStatement.mockRejectedValueOnce(prerequisiteError())
+    await user.click(action === 'preview' ? preview : apply)
+
+    expect(await screen.findByText(/original charge first/)).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: /confirm statement revision/i })).toBeNull()
+    expect(screen.queryByText('Matched 2')).toBeNull()
+    expect(apply).toBeDisabled()
+
+    await user.click(preview)
+    expect(await screen.findByText('Matched 2')).toBeVisible()
+    expect(mockPreviewStatement.mock.lastCall?.[0]).not.toHaveProperty('allowStatementRevision')
+    expect(screen.getByRole('checkbox', { name: /confirm statement revision/i })).not.toBeChecked()
+    expect(apply).toBeDisabled()
   })
 
   it('clears a stale statement preview and disables apply after a 409', async () => {
@@ -438,7 +476,7 @@ describe('EtsyFeeReconciliationPanel', () => {
     await waitFor(() => expect(screen.getByText('This statement was already applied; no writes were made.')).toBeInTheDocument())
   })
 
-  it('keeps summary refresh disabled until concurrent applies finish reloading status', async () => {
+  it('keeps summary refresh disabled until concurrent requests finish reloading status', async () => {
     const user = userEvent.setup()
     const firstReload = deferred<typeof summary>()
     const secondReload = deferred<typeof summary>()
@@ -446,20 +484,17 @@ describe('EtsyFeeReconciliationPanel', () => {
       .mockResolvedValueOnce(summary)
       .mockReturnValueOnce(firstReload.promise)
       .mockReturnValueOnce(secondReload.promise)
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true })
     mockPreviewStatement.mockResolvedValueOnce(statementPreviewWithoutRevision)
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
 
-    await screen.findByText('2,411 Etsy sales need statement verification')
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply payment fee changes' })).toBeEnabled())
+    await screen.findByText('Awaiting verification: 2,411')
 
     await user.type(screen.getByLabelText('Statement month'), '2025-07')
     await user.upload(screen.getByLabelText('Statement CSV file'), new File(['sanitized,csv'], 'statement.csv', { type: 'text/csv' }))
     await user.click(screen.getByRole('button', { name: 'Preview statement' }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeEnabled())
 
-    await user.click(screen.getByRole('button', { name: 'Apply payment fee changes' }))
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }))
     await waitFor(() => expect(mockSummary).toHaveBeenCalledTimes(2))
     await user.click(screen.getByRole('button', { name: 'Apply statement changes' }))
     await waitFor(() => expect(mockSummary).toHaveBeenCalledTimes(3))
@@ -495,20 +530,17 @@ describe('EtsyFeeReconciliationPanel', () => {
       .mockResolvedValueOnce(summary)
       .mockReturnValueOnce(olderFailure.promise)
       .mockReturnValueOnce(newerSuccess.promise)
-    mockPreviewPayment.mockResolvedValueOnce({ ...paymentPreview, canApplyCanonicalFees: true })
     mockPreviewStatement.mockResolvedValueOnce(statementPreviewWithoutRevision)
     render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
 
-    await screen.findByText('2,411 Etsy sales need statement verification')
-    await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply payment fee changes' })).toBeEnabled())
+    await screen.findByText('Awaiting verification: 2,411')
 
     await user.type(screen.getByLabelText('Statement month'), '2025-07')
     await user.upload(screen.getByLabelText('Statement CSV file'), new File(['sanitized,csv'], 'statement.csv', { type: 'text/csv' }))
     await user.click(screen.getByRole('button', { name: 'Preview statement' }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeEnabled())
 
-    await user.click(screen.getByRole('button', { name: 'Apply payment fee changes' }))
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }))
     await waitFor(() => expect(mockSummary).toHaveBeenCalledTimes(2))
     await user.click(screen.getByRole('button', { name: 'Apply statement changes' }))
     await waitFor(() => expect(mockSummary).toHaveBeenCalledTimes(3))
@@ -517,7 +549,7 @@ describe('EtsyFeeReconciliationPanel', () => {
       newerSuccess.resolve(newerSummary)
       await Promise.resolve()
     })
-    await waitFor(() => expect(screen.getByText('7 Etsy sales need statement verification')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Awaiting verification: 7')).toBeInTheDocument())
 
     await act(async () => {
       olderFailure.reject(new Error('stale summary failure'))

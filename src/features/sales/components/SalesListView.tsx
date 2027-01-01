@@ -1,5 +1,5 @@
 import {
-  ArrowPathRoundedSquareIcon,
+  ArrowDownTrayIcon,
   ChartBarIcon,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -15,7 +15,8 @@ import type { Sale, SaleChannel, SalesSort, SalesSummary, SortDirection } from '
 import type { SalesVerificationFilter } from '../../../lib/api'
 import { formatCurrency } from '../../../lib/formatting'
 import MarginBadge from './MarginBadge'
-import EtsyFeeDetails from './EtsyFeeDetails'
+import type { LedgerRetryState } from '../hooks/useLedgerRefresh'
+import EtsyFeeDetails, { EtsyFeeStatus } from './EtsyFeeDetails'
 import { channelColors, channelLabels } from '../constants'
 import { formatDate } from '../utils'
 
@@ -47,6 +48,8 @@ export default function SalesListView({
   setViewMode,
   onResolveSale,
   registerFeeSummaryRefresh,
+  onRetryLedger,
+  ledgerRetryState,
   loadData,
   onPageChange,
   onPageSizeChange,
@@ -77,6 +80,8 @@ export default function SalesListView({
   handleExpand: (id: string) => void
   setViewMode: (mode: 'list' | 'record') => void
   onResolveSale: (sale: Sale) => void
+  onRetryLedger: (sale: Sale) => Promise<void>
+  ledgerRetryState: (sale: Sale) => LedgerRetryState | undefined
   registerFeeSummaryRefresh: (refresh: (() => Promise<void>) | null) => void
   loadData: (isInitialLoad?: boolean) => void
   onPageChange: (page: number) => void
@@ -85,27 +90,27 @@ export default function SalesListView({
   // List View (default)
   return (
     <div className="space-y-4">
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xl font-semibold">Sales</h2>
-        <div className="flex gap-2">
+        <button
+          onClick={() => setShowSummary(!showSummary)}
+          className={`ml-auto p-2 rounded-lg ${showSummary ? 'bg-primary-100 text-primary-700' : 'bg-gray-100 text-gray-600'}`}
+          title="Toggle summary"
+          aria-pressed={showSummary}
+        >
+          <ChartBarIcon className="h-5 w-5" />
+        </button>
+        <div className="flex w-full gap-2 text-sm sm:w-auto sm:text-base">
           <button
             onClick={() => setShowEtsyOrdersPanel(true)}
-            className="btn-secondary flex items-center gap-1"
-            title="Import pending Etsy orders"
+            className="btn-primary flex min-h-11 flex-1 items-center justify-center gap-2 px-2 sm:flex-none sm:px-4"
           >
-            <ArrowPathRoundedSquareIcon className="h-5 w-5" />
-            Etsy Sync
-          </button>
-          <button
-            onClick={() => setShowSummary(!showSummary)}
-            className={`p-2 rounded-lg ${showSummary ? 'bg-primary-100 text-primary-700' : 'bg-gray-100 text-gray-600'}`}
-            title="Toggle summary"
-          >
-            <ChartBarIcon className="h-5 w-5" />
+            <ArrowDownTrayIcon className="hidden h-5 w-5 min-[390px]:block" />
+            Import Etsy orders
           </button>
           <button
             onClick={() => setViewMode('record')}
-            className="btn-primary flex items-center gap-1"
+            className="btn-secondary flex min-h-11 items-center justify-center gap-1 px-3 sm:px-4"
           >
             <PlusIcon className="h-5 w-5" />
             Record Sale
@@ -121,8 +126,18 @@ export default function SalesListView({
       />
 
       {(summary?.unverifiedEtsySales ?? 0) > 0 && (
-        <div className="card border-amber-200 bg-amber-50 text-sm text-amber-800">
-          {summary?.unverifiedEtsySales} Etsy sales in this period still need statement verification
+        <div className="card flex flex-wrap items-center justify-between gap-x-4 border-blue-200 bg-blue-50 py-2 text-sm text-blue-900">
+          <p>
+            {summary?.unverifiedEtsySales} Etsy {summary?.unverifiedEtsySales === 1 ? 'sale awaits' : 'sales await'} fee verification.
+            {' '}New imports are checked automatically.
+          </p>
+          <button
+            type="button"
+            className="min-h-10 font-medium underline underline-offset-2"
+            onClick={() => setVerificationStatus(verificationStatus === 'needs_verification' ? '' : 'needs_verification')}
+          >
+            {verificationStatus === 'needs_verification' ? 'Clear verification filter' : 'Show outstanding checks'}
+          </button>
         </div>
       )}
 
@@ -202,6 +217,7 @@ export default function SalesListView({
             <option value="NOT_APPLICABLE">Not applicable</option>
             <option value="PENDING">Pending</option>
             <option value="PAYMENT_SYNCED">Payment synced</option>
+            <option value="LEDGER_VERIFIED">Verified by Etsy ledger</option>
             <option value="STATEMENT_VERIFIED">Statement verified</option>
             <option value="MANUALLY_VERIFIED">Manually verified</option>
             <option value="MANUAL_REVIEW">Manual review</option>
@@ -288,6 +304,7 @@ export default function SalesListView({
                     )}
                   </div>
                 </div>
+                {sale.saleChannel === 'etsy' && <EtsyFeeStatus sale={sale} />}
               </button>
 
               {expandedId === sale.id && (
@@ -318,7 +335,12 @@ export default function SalesListView({
 
                   {sale.saleChannel === 'etsy' && (
                     <>
-                      <EtsyFeeDetails sale={sale} />
+                      <EtsyFeeDetails
+                        sale={sale}
+                        onRetry={onRetryLedger}
+                        retryState={ledgerRetryState(sale)}
+                        refreshing={isUpdating}
+                      />
                       {needsVerification(sale.etsyFeeReconciliationStatus) && (
                         <button
                           type="button"

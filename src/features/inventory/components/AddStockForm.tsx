@@ -7,13 +7,15 @@ import AddStockDetailsView from './AddStockDetailsView'
 import AddStockLinkBarcodeView from './AddStockLinkBarcodeView'
 import AddStockNewProductView from './AddStockNewProductView'
 import AddStockSelectView from './AddStockSelectView'
+import ReceiptImport from '../receipts/ReceiptImport'
+import type { SavedReceipt } from '../receipts/receiptDraft'
 
 interface AddStockFormProps {
-  onSuccess?: () => void
+  onSuccess?: (receipt?: SavedReceipt) => void
   onClose?: () => void
 }
 
-type FormMode = 'select' | 'scan' | 'form' | 'newProduct' | 'linkBarcode'
+type FormMode = 'select' | 'scan' | 'form' | 'newProduct' | 'linkBarcode' | 'receipt'
 
 export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) {
   const [mode, setMode] = useState<FormMode>('select')
@@ -32,6 +34,7 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
   const [handheldBarcode, setHandheldBarcode] = useState('')
   const [isProcessingHandheld, setIsProcessingHandheld] = useState(false)
   const handheldInputRef = useRef<HTMLInputElement>(null)
+  const barcodeRequest = useRef(0)
 
   // New product creation state
   const [scannedBarcode, setScannedBarcode] = useState<string | null>(null)
@@ -51,7 +54,7 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
   }, [])
 
   useEffect(() => {
-    if (mode !== 'select') return
+    if (mode !== 'select' || window.matchMedia?.('(pointer: coarse)')?.matches) return
 
     const timer = setTimeout(() => {
       const activeElement = document.activeElement
@@ -96,13 +99,16 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
   }
 
   const handleBarcodeScan = async (barcode: string) => {
+    const request = ++barcodeRequest.current
     setScanError(null)
     setScannedBarcode(barcode)
     try {
       const product = await products.getByBarcode(barcode)
+      if (request !== barcodeRequest.current) return
       setSelectedProduct(product)
       setMode('form')
     } catch {
+      if (request !== barcodeRequest.current) return
       setSelectedProduct(null)
       setNewProductName('')
       setNewProductUnit('units')
@@ -111,6 +117,7 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
   }
 
   const handleProductSelect = (product: Product) => {
+    barcodeRequest.current++
     setSelectedProduct(product)
     setMode('form')
     productSearch.setSearch('')
@@ -215,12 +222,19 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
     }
   }
 
+  if (mode === 'receipt') {
+    return <ReceiptImport onBack={() => setMode('select')} onClose={onClose} onSuccess={onSuccess} />
+  }
+
   if (mode === 'scan') {
     return (
       <BarcodeScanner
         onScan={handleBarcodeScan}
         onError={(err) => setScanError(err)}
-        onClose={() => setMode('select')}
+        onClose={() => {
+          barcodeRequest.current++
+          setMode('select')
+        }}
       />
     )
   }
@@ -270,7 +284,14 @@ export default function AddStockForm({ onSuccess, onClose }: AddStockFormProps) 
               setHandheldBarcode={setHandheldBarcode}
               handleHandheldSubmit={handleHandheldSubmit}
               isProcessingHandheld={isProcessingHandheld}
-              onUseCamera={() => setMode('scan')}
+              onUseCamera={() => {
+                barcodeRequest.current++
+                setMode('scan')
+              }}
+              onScanReceipt={() => {
+                barcodeRequest.current++
+                setMode('receipt')
+              }}
               searchQuery={productSearch.search}
               setSearchQuery={productSearch.setSearch}
               isInitialLoading={productSearch.isInitialLoading}

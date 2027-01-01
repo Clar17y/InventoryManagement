@@ -1,4 +1,4 @@
-import { PickRule, PrismaClient } from '@prisma/client'
+import type { PickRule, Prisma, PrismaClient } from '@prisma/client'
 import { prisma } from '../prisma'
 
 // Type for Prisma client or transaction client
@@ -25,7 +25,7 @@ export interface RequirementAllocation {
 
 type LotWithProduct = {
   id: string
-  remaining: unknown
+  remaining: number
   unitCost: unknown
   receivedAt: Date
   expiresAt: Date | null
@@ -52,151 +52,138 @@ function sortLotsByPickRule(lots: LotWithProduct[], pickRule: PickRule): LotWith
   })
 }
 
-function allocateFromLots(sortedLots: LotWithProduct[], quantityNeeded: number) {
-  const allocations: AllocationLine[] = []
-  let remaining = quantityNeeded
-  let totalCost = 0
+// InventoryLot, HamperRequirement and SaleConsumption use Decimal(10, 3).
+export function thousandths(quantity: number) {
+  return Math.round(quantity * 1000)
+}
 
-  for (const lot of sortedLots) {
-    if (remaining <= 0) break
+export interface Stock {
+  categoryId: string
+  categoryName: string
+  isProductRestricted: boolean
+  products: Prisma.ProductGetPayload<{ include: { lots: true } }>[]
+  unavailableProducts: Array<{ productName: string; reason: 'archived' | 'different_category' }>
+}
 
-    const allocateQty = Math.min(remaining, Number(lot.remaining))
-    if (allocateQty > 0) {
-      allocations.push({
-        lotId: lot.id,
-        productId: lot.productId,
-        productName: lot.productName,
-        quantity: allocateQty,
-        unitCost: Number(lot.unitCost),
-      })
-      totalCost += allocateQty * Number(lot.unitCost)
-      remaining -= allocateQty
+// Cache only category-wide reads, scoped to one planning pass. A variant with
+// mappings stays restricted even if none of its products are eligible anymore.
+export async function loadStock(
+  categoryId: string,
+  variantId: string | null,
+  client: PrismaClientLike,
+  categories?: Map<string, Stock>
+): Promise<Stock> {
+  const lots = { where: { remaining: { gt: 0 } } }
+  if (variantId) {
+    const mappings = await client.hamperVariantMapping.findMany({
+      where: { variantId, categoryId },
+      orderBy: { priority: 'asc' },
+      include: { category: true, product: { include: { lots } } },
+    })
+    if (mappings.length) {
+      const products: Stock['products'] = []
+      const unavailableProducts: Stock['unavailableProducts'] = []
+      for (const { product } of mappings) {
+        if (!product.isActive || product.categoryId !== categoryId) {
+          unavailableProducts.push({
+            productName: product.name,
+            reason: product.isActive ? 'different_category' : 'archived',
+          })
+        } else {
+          products.push(product)
+        }
+      }
+      return {
+        categoryId,
+        categoryName: mappings[0].category.name,
+        products,
+        unavailableProducts,
+        isProductRestricted: true,
+      }
     }
   }
 
-  return { allocations, totalCost, fulfilled: remaining <= 0 }
-}
-
-// Allocate stock for a requirement based on pick rule
-// Accepts optional client for use within transactions
-export async function allocateStockForRequirement(
-  categoryId: string,
-  quantityNeeded: number,
-  pickRule: PickRule,
-  client: PrismaClientLike = prisma
-): Promise<RequirementAllocation> {
+  const cached = categories?.get(categoryId)
+  if (cached) return cached
   const category = await client.componentCategory.findUnique({
     where: { id: categoryId },
-    include: {
-      products: {
-        where: { isActive: true },
-        include: {
-          lots: {
-            where: { remaining: { gt: 0 } },
-          },
-        },
-      },
-    },
+    include: { products: { where: { isActive: true }, include: { lots } } },
+  })
+  const stock = {
+    categoryId,
+    categoryName: category?.name ?? 'Unknown',
+    products: category?.products ?? [],
+    unavailableProducts: [],
+    isProductRestricted: false,
+  }
+  categories?.set(categoryId, stock)
+  return stock
+}
+
+// Use one source for allocation and its explanation, including mapped products
+// with no lots. Reservations are in thousandths, scoped to one order.
+export function getStockAvailability(
+  stock: Stock,
+  pickRule: PickRule,
+  reserved: ReadonlyMap<string, number> = new Map()
+) {
+  const { products, isProductRestricted } = stock
+  const seen = new Set<string>()
+  const lots: LotWithProduct[] = []
+  let reservedForOrder = 0
+  const eligibleProducts = products.map(product => {
+    const productLots: LotWithProduct[] = []
+    let available = 0
+    for (const lot of product.lots) {
+      if (seen.has(lot.id)) continue
+      seen.add(lot.id)
+      const quantity = thousandths(Number(lot.remaining))
+      const held = Math.min(quantity, reserved.get(lot.id) ?? 0)
+      reservedForOrder += held
+      available += quantity - held
+      productLots.push({
+        ...lot, productId: product.id, productName: product.name, remaining: quantity - held,
+      })
+    }
+    // Variant alternatives are ordered by priority. Only sort within each alternative.
+    lots.push(...(isProductRestricted ? sortLotsByPickRule(productLots, pickRule) : productLots))
+    return { productId: product.id, productName: product.name, unit: product.unit, available: available / 1000 }
   })
 
-  if (!category) {
-    return {
-      categoryId,
-      categoryName: 'Unknown',
-      quantityRequired: quantityNeeded,
-      allocations: [],
-      totalCost: 0,
-      fulfilled: false,
-    }
-  }
-
-  // Gather all available lots across products in category
-  const allLots: LotWithProduct[] = category.products.flatMap((product) =>
-    product.lots.map((lot) => ({
-      ...lot,
-      productId: product.id,
-      productName: product.name,
-    }))
-  )
-
-  const sortedLots = sortLotsByPickRule(allLots, pickRule)
-  const { allocations, totalCost, fulfilled } = allocateFromLots(sortedLots, quantityNeeded)
-
   return {
-    categoryId,
-    categoryName: category.name,
-    quantityRequired: quantityNeeded,
-    allocations,
-    totalCost,
-    fulfilled,
+    eligibleProducts, reservedForOrder: reservedForOrder / 1000,
+    lots: isProductRestricted ? lots : sortLotsByPickRule(lots, pickRule),
   }
 }
 
-// Allocate stock for a variant requirement using waterfall by priority
-// Multiple mappings per category = alternatives. Priority 1 tried first, then 2, etc.
-// Pick rule applies within each product's lots, not globally across alternatives.
-// Accepts optional client for use within transactions
-export async function allocateStockForVariantRequirement(
-  variantId: string,
-  categoryId: string,
-  quantityNeeded: number,
-  pickRule: PickRule,
-  client: PrismaClientLike = prisma
-): Promise<RequirementAllocation> {
-  // Get mappings ORDERED BY PRIORITY (lower = higher preference)
-  const mappings = await client.hamperVariantMapping.findMany({
-    where: {
-      variantId,
-      categoryId,
-    },
-    orderBy: { priority: 'asc' },
-    include: {
-      category: true,
-      product: {
-        include: {
-          lots: {
-            where: { remaining: { gt: 0 } },
-          },
-        },
-      },
-    },
-  })
-
-  if (mappings.length === 0) {
-    // No mapping for this category - fall back to category-wide allocation
-    return allocateStockForRequirement(categoryId, quantityNeeded, pickRule, client)
-  }
-
-  // WATERFALL: Try each product in priority order
-  let remaining = quantityNeeded
-  const allocations: AllocationLine[] = []
-  let totalCost = 0
-
-  for (const mapping of mappings) {
-    if (remaining <= 0) break
-
-    const productLots: LotWithProduct[] = mapping.product.lots.map((lot) => ({
-      ...lot,
-      productId: mapping.product.id,
-      productName: mapping.product.name,
-    }))
-
-    const sorted = sortLotsByPickRule(productLots, pickRule)
-    const result = allocateFromLots(sorted, remaining)
-
-    allocations.push(...result.allocations)
-    totalCost += result.totalCost
-    remaining -= result.allocations.reduce((sum, a) => sum + a.quantity, 0)
-  }
-
-  // Use first mapping for category info (all mappings share same category)
-  const firstMapping = mappings[0]
+export function allocationLine(lot: LotWithProduct, amountInThousandths: number): AllocationLine {
   return {
-    categoryId: firstMapping.categoryId,
-    categoryName: firstMapping.category.name,
-    // Don't set productId/productName when multiple products could be used
-    productId: mappings.length === 1 ? firstMapping.product.id : undefined,
-    productName: mappings.length === 1 ? firstMapping.product.name : undefined,
+    lotId: lot.id, productId: lot.productId, productName: lot.productName,
+    quantity: amountInThousandths / 1000, unitCost: Number(lot.unitCost),
+  }
+}
+
+function allocateStock(stock: Stock, quantityNeeded: number, pickRule: PickRule): RequirementAllocation {
+  const { categoryId, categoryName, isProductRestricted } = stock
+  const { eligibleProducts, lots } = getStockAvailability(stock, pickRule)
+  const allocations: AllocationLine[] = []
+  let remaining = thousandths(quantityNeeded)
+  let totalCost = 0
+  for (const lot of lots) {
+    if (remaining <= 0) break
+    const take = Math.min(remaining, lot.remaining)
+    if (take <= 0) continue
+    const line = allocationLine(lot, take)
+    allocations.push(line)
+    totalCost += line.quantity * line.unitCost
+    remaining -= take
+  }
+
+  const mapped = isProductRestricted && eligibleProducts.length === 1 ? eligibleProducts[0] : undefined
+  return {
+    categoryId,
+    categoryName,
+    ...(mapped && { productId: mapped.productId, productName: mapped.productName }),
     quantityRequired: quantityNeeded,
     allocations,
     totalCost,
@@ -204,3 +191,23 @@ export async function allocateStockForVariantRequirement(
   }
 }
 
+export async function allocateStockForRequirement(
+  categoryId: string,
+  quantityNeeded: number,
+  pickRule: PickRule,
+  client: PrismaClientLike = prisma
+): Promise<RequirementAllocation> {
+  const stock = await loadStock(categoryId, null, client)
+  return allocateStock(stock, quantityNeeded, pickRule)
+}
+
+export async function allocateStockForVariantRequirement(
+  variantId: string,
+  categoryId: string,
+  quantityNeeded: number,
+  pickRule: PickRule,
+  client: PrismaClientLike = prisma
+): Promise<RequirementAllocation> {
+  const stock = await loadStock(categoryId, variantId, client)
+  return allocateStock(stock, quantityNeeded, pickRule)
+}

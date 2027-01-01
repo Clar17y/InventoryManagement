@@ -1,9 +1,9 @@
-import type { SaleFeeSnapshot } from '../../lib/etsy/fees/types'
 import {
   StatementReconciliationConflictError,
   type FeeReconciliationRepository,
   type FeeReconciliationTransaction,
   type SavedStatementImport,
+  type StatementSaleSnapshot as SaleFeeSnapshot,
 } from '../../lib/etsy/fees/reconciliationService'
 export const attributedCsv = `Date,Type,Description,Info,Currency,Amount,Fees & Taxes,Net
 31 Jul 2025,Sale,Payment for Order #4137418052,,GBP,39.99,-4.00,35.99
@@ -149,6 +149,7 @@ export function createFeeDbFixture(initial: { sales: SaleFeeSnapshot[] }): FeeRe
             etsyPaymentNetPence: proposal.etsyPaymentNetPence,
             etsyManualResolutionNote: proposal.etsyManualResolutionNote,
             status: proposal.status,
+            ledgerCheckPending: false,
           }
           pendingSaleWrites += 1
           pendingWrites += 1

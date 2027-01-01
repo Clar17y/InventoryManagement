@@ -30,6 +30,7 @@ import {
 } from '#contracts/routes/etsySync'
 import {
   etsyFeeReconciliationSummaryResponseSchema,
+  etsyLedgerRetryResponseSchema,
   etsyPaymentFeeApplyResponseSchema,
   etsyPaymentFeePreviewResponseSchema,
   etsyStatementFeeApplyResponseSchema,
@@ -421,6 +422,30 @@ describe('etsy API', () => {
       })
     })
 
+    it('keeps order recovery details when parsing a mixed batch', () => {
+      const failure = {
+        receiptId: 678, success: false, code: 'insufficient_stock',
+        shortages: [{
+          key: 'tea-mint', categoryId: 'tea', categoryName: 'Tea', variantId: 'mint',
+          variantName: 'Mint', items: ['Gift bag'], pickRule: 'FIFO', need: 2, have: 0, missing: 2,
+          isProductRestricted: true, reservedForOrder: 1,
+          reservedLots: [{ lotId: 'tea-lot', quantity: 0.125 }],
+          eligibleProducts: [{ productId: 'a', productName: 'Mint', available: 0 }],
+          otherProducts: [{ productId: 'b', productName: 'Lemon', available: 3, unit: 'bags' }],
+          unavailableProducts: [
+            { productName: 'Chai', reason: 'archived' },
+            { productName: 'Coffee', reason: 'different_category' },
+          ],
+        }],
+      }
+      const success = { ...sampleBulk.results[0], warnings: ['Option unmatched'] }
+      const result = etsyOrdersBulkImportResponseSchema.parse({
+        ...sampleBulk, failed: 1, results: [success, failure],
+      })
+      expect(result.results[0]).toEqual(success)
+      expect(result.results[1]).toEqual(failure)
+    })
+
     it('requires fee reconciliation on successful rows but not failed rows', () => {
       const successfulWithoutFees = etsyOrdersBulkImportResponseSchema.safeParse({
         success: true,
@@ -683,6 +708,18 @@ describe('etsy API', () => {
         '/etsy/fees/reconciliation-summary',
         etsyFeeReconciliationSummaryResponseSchema,
       )
+    })
+
+    it('queues a ledger check using only the sale ID and requires a positive acknowledgement', async () => {
+      const saleId = 'c123456789012345678901234'
+      mockRequestWithSchema.mockResolvedValue({ queued: true })
+      await expect(etsy.retryLedgerSale(saleId)).resolves.toEqual({ queued: true })
+      expect(mockRequestWithSchema).toHaveBeenCalledWith(
+        '/etsy/fees/reconcile/ledger',
+        etsyLedgerRetryResponseSchema,
+        { method: 'POST', body: JSON.stringify({ saleId }) },
+      )
+      expect(etsyLedgerRetryResponseSchema.safeParse({ queued: false }).success).toBe(false)
     })
 
     it('previews Payment fees with the exact request body', async () => {

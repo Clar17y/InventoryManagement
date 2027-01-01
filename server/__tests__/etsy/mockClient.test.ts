@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { MockEtsyClient } from '../../lib/etsy/mockClient';
+import { createLedgerReader } from '../../lib/etsy/fees/ledgerEvidence';
 import { EtsyApiError, type EtsyPayment } from '../../lib/etsy/types';
 import {
   SINGLE_VARIANT_LISTING,
@@ -151,6 +152,16 @@ describe('MockEtsyClient', () => {
   });
 
   describe('getReceipts', () => {
+    it('reports the configured shop but cannot supply real order evidence', async () => {
+      const shop = { shop_id: 910, shop_name: 'Test', user_id: 99 };
+      const mock = new MockEtsyClient({ shop });
+      expect((await mock.getReceipts()).shopId).toBe('910');
+      const read = createLedgerReader(mock);
+      expect(await read({
+        shopId: '910', receiptId: '3001', saleDate: new Date(0), grossPence: 7000, postagePence: 500,
+      }, new Date())).toMatchObject({ kind: 'review', reason: expect.stringContaining('connection') });
+    });
+
     it('returns receipts', async () => {
       const { receipts, count } = await client.getReceipts();
       expect(count).toBeGreaterThan(0);

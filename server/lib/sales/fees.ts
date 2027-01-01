@@ -20,7 +20,7 @@ export interface EtsyFeesBreakdown {
 }
 
 export function calculateEtsyFees(params: {
-  grossRevenue: number
+  itemSubtotal: number
   postageCharged: number
   saleChannel: SaleChannel
   feeConfig: FeeConfig | null
@@ -37,8 +37,8 @@ export function calculateEtsyFees(params: {
     }
   }
 
-  const total = params.grossRevenue + params.postageCharged
-  const transactionFee = params.grossRevenue * Number(params.feeConfig.transactionFee)
+  const total = params.itemSubtotal + params.postageCharged
+  const transactionFee = params.itemSubtotal * Number(params.feeConfig.transactionFee)
   const postageTransactionFee = params.postageCharged * Number(params.feeConfig.transactionFee)
   const regulatoryFee = total * Number(params.feeConfig.regulatoryFee)
   const processingFee = total * Number(params.feeConfig.paymentFeePercent) + Number(params.feeConfig.paymentFeeFixed)

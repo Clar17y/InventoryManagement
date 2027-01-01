@@ -1,20 +1,20 @@
 # Etsy Offsite Ads Fee Reconciliation Runbook
 
-This procedure is the operator gate for a historical Etsy fee reconciliation. It is deliberately separate from feature deployment: deploying the code does not authorize changing production sale records.
+New Etsy imports are checked automatically against the connected shop’s itemised payment account ledger. This runbook also covers exceptions and historical statements. Deploying a new version does not run a historical backfill or authorise one.
 
 ## Safety boundary (read before every run)
 
-> **All Etsy endpoints used by this feature are read-only. The statement apply changes only local database sale records (and the local statement-import audit row); it never changes an Etsy order, listing, shop, advert, or budget. A validated Payment apply changes only local `Sale` rows, including canonical `etsyFees`, `netRevenue`, and `margin` plus reconciliation evidence fields.**
+> **Etsy reads are read-only.** Automatic checks update local sale fees and verification metadata for newly imported receipts. An explicit statement apply updates local sales and the statement audit record. Neither path edits Etsy or consumes stock a second time.
 
 - Do not paste live receipt IDs, customer information, or statement CSV contents into the repository, an issue, or a commit. Keep review exports outside the repository.
-- `ETSY_PAYMENT_FEES_VALIDATED=false` is the safe default. A Payment preview is an observation; while the flag is false, Payment apply returns `applied: false` and does not change canonical fees or profit.
+- The old `ETSY_PAYMENT_FEES_VALIDATED` flag no longer enables writes. The receipt payment fee represents processing. Only the itemised ledger can establish the other seller charges automatically.
 - Every statement change requires a fresh preview fingerprint. A preview is no-write. Apply is atomic and idempotent, but there is no in-app reverse/rollback endpoint.
 - No production migration, Payment apply, statement apply, or historical backfill is authorized by this document. Each production action requires immediate, explicit written authorization for that exact action and a provider backup/PITR recovery point recorded immediately beforehand.
 - Stop if a command would use a production `DATABASE_URL` or a real Etsy mutation endpoint. This runbook does not authorize production apply; obtain explicit approval from the data owner at the approval gate below.
 
 ## Where the workflow lives
 
-In the UI open **Sales → Etsy order sync → Etsy fee reconciliation**. The panel exposes the status summary, Payment preview/apply, monthly statement upload, review IDs, and statement preview/apply.
+In **Sales → Import Etsy orders → Review fees**, review the counts, upload a monthly CSV or check payment processing. In **Sales**, use **Verification status → Manual review** and expand the affected sale to see the reason, retry eligible checks or resolve an exception.
 
 The equivalent authenticated API endpoints are:
 
@@ -22,7 +22,8 @@ The equivalent authenticated API endpoints are:
 | --- | --- | --- |
 | Status counts | `GET /api/etsy/fees/reconciliation-summary` | No |
 | Payment preview | `POST /api/etsy/fees/reconcile/payments/preview` | No |
-| Payment apply | `POST /api/etsy/fees/reconcile/payments/apply` | Local `Sale` rows only, and only when validated |
+| Legacy Payment apply | `POST /api/etsy/fees/reconcile/payments/apply` | No. Rechecks the fingerprint and returns `applied: false` |
+| Check again | `POST /api/etsy/fees/reconcile/ledger` with `{ "saleId": "…" }` | Queues an eligible sale and returns HTTP 202. A stale or ineligible request returns 409 |
 | Statement preview | `POST /api/etsy/fees/statements/preview` | No |
 | Statement apply | `POST /api/etsy/fees/statements/apply` | Local `Sale` rows and `EtsyStatementImport` only |
 
@@ -50,70 +51,25 @@ Get-ChildItem backups/backup_*.json.gz |
 
 The expected artifact is `backups/backup_YYYY-MM-DD.json.gz`. Verify that it can be copied to the approved recovery location. The repository backup script exports JSON; it is not an automatic restore command. If rollback is required, use the database provider's approved point-in-time/backup restore process (see **Rollback**).
 
-## 2. Keep the Payment validation gate disabled
+## 2. Automatic ledger checks
 
-Set this in the server environment and restart the server before the first check:
+Apply the additive `20270101151000_etsy_ledger_verification` migration and regenerate Prisma Client before starting this version. The migration does not queue existing sales. The server in `server/index.ts` resumes due work at startup and after each committed Etsy import. It sleeps when no work remains. No separate cron service or extra OAuth permission is needed.
 
-```dotenv
-ETSY_PAYMENT_FEES_VALIDATED=false
-```
+- The import saves the originating shop and the first due time with the sale. The first check waits until at least two minutes after Etsy created the receipt. Imported older orders can be checked straight away. An offline API or worker cannot roll back the sale.
+- The reader always uses the shop saved with the import, even if the default shop changes. It checks the receipt, gross including delivery once, item transactions, settled payment and GBP amounts. It starts at the beginning of the sale month in London time. The grace period ends 24 hours after the later of month end or the most recent relevant dispatch, payment or ledger timestamp.
+- The reader checks all pages in windows of up to 16 days. When a fee could be missing or late it can extend the search through the available entries, up to 96 days from the start of the sale month and 100 pages in total. If the entry count changes while reading or a page is short, the server discards the partial result and retries from the first page. Inconsistent dates, duplicate entries, gaps and incomplete evidence cannot produce a verified zero.
+- A positive Offsite Ads charge links to the receipt. Its VAT links to the charge through Etsy’s parent entry ID. An early match gets a final recheck after the grace period. An order with no ad charge stays pending until that period has ended and the required entries are present.
+- While waiting for dispatch, settlement or the shop to reconnect, the server checks every six hours during the first week after the sale, then daily. These waits, a scheduled month-end check and a successful read reset the temporary failure count. A temporary read failure gets up to eight retries, starting after five minutes and increasing to daily. Restarting the server resumes saved checks.
+- A successful check replaces the estimated order charges with the actual transaction, delivery, regulatory, processing and Offsite Ads fees plus their VAT. The existing listing allowance remains separately labelled as an estimate included in the total. Shop advertising, new listings and renewals cannot reliably be assigned to individual orders and are excluded from the ledger allocation. Net revenue and margin change by the same fee delta, once.
+- Rechecks compare the original sale and receipt group again before saving. An operator resolution or an explicit statement takes precedence. Ledger verification uses its own source and leaves the CSV audit history untouched.
 
-Confirm the process value without printing any other secrets:
+## 3. Handling exceptions
 
-```powershell
-if ($env:ETSY_PAYMENT_FEES_VALIDATED -ne 'false') {
-  throw 'Refusing to continue: ETSY_PAYMENT_FEES_VALIDATED must be false'
-}
-```
+A refund, credit, ambiguous order group, unsupported currency, conflicting amounts or exhausted retries requires attention. If the original shop’s access has expired, open **Sales → Import Etsy orders → Connect Etsy Shop** and reconnect the same shop. Its checks remain scheduled. To see new orders after reconnecting, reopen the panel or tap **Refresh**. The previous amounts stay in place. Check the reason on the expanded sale. With the right Etsy shop connected, **Check again** requests a fresh read for a single eligible order. The API accepts a local sale ID only. It cannot override a completed statement or manual resolution.
 
-Do not enable the gate based on a percentage assumption. The gate may be enabled only after both validation examples in the next section agree on field meaning and totals.
+Use the original monthly CSV for missing or conflicting order evidence, including later credits. For a later credit on an order checked by the ledger, import the statement containing the original charge first. If that statement is missing, the whole credit file is blocked before saving any changes. After applying the original statement, preview and apply the same credit file again. Revision confirmation cannot skip this step. The CSV verifies the Offsite Ads components. It does not recalculate unrelated processing or seller fees. Use the explicit manual workflow for any remaining exception. Never infer a missing ad charge from a percentage or from the processing payment alone.
 
-## 3. Dry-run / Payment previews (two known examples)
-
-Use one receipt that a monthly statement proves **attributed** and one receipt that a statement proves **not attributed**. Keep the IDs in the temporary review directory or the change record, never in source control. Preview each receipt separately while the gate remains false.
-
-Payment checks are aggregate diagnostics, not itemized Offsite Ads evidence. A valid Payment aggregate can confirm the gross/fees/net arithmetic used by the reconciliation gate, but it cannot verify whether a particular receipt was charged Offsite Ads. Use the monthly statement for order-level Offsite attribution. When the operator does not provide an explicit receipt list, automatic checks skip obvious placeholder IDs (for example, numeric IDs shorter than six digits); those skipped sales are not requested from Etsy and are not modified. Explicit receipt lists are checked as supplied and still require operator review.
-
-> **Current shipped-surface blocker:** the current reconciliation panel and Payment preview API expose only canonical old/new fee, net-revenue, and margin summaries. They do not expose the normalized Payment gross, aggregate fees, or net values needed for this validation. Therefore the two-receipt Payment validation below cannot currently be completed from the shipped UI/API, and the gate must remain `ETSY_PAYMENT_FEES_VALIDATED=false`.
-
-Do not infer or reconstruct the missing Payment values from the canonical local sale totals. Before enabling the gate, a controlled diagnostic or narrowly scoped feature must expose the normalized Payment gross/fees/net values as read-only evidence, with no canonical writes. That diagnostic must itself be tested against the two statement examples and reviewed by the data owner. Until then, use Payment previews only as observe-only diagnostics and complete historical attribution through statement previews.
-
-UI path: click **Check payment fees**. For an API-only check, use placeholders and save only the structured response:
-
-```powershell
-$body = @{ receiptIds = @('<KNOWN_ATTRIBUTED_RECEIPT_ID>') } |
-  ConvertTo-Json -Depth 3
-$attributedPreview = Invoke-RestMethod `
-  -Uri "$AppUrl/api/etsy/fees/reconcile/payments/preview" `
-  -Method Post `
-  -Headers @{ Authorization = "Bearer $AuthToken" } `
-  -ContentType 'application/json' `
-  -Body $body
-$attributedPreview | ConvertTo-Json -Depth 12 |
-  Set-Content (Join-Path $ReviewDir 'payment-attributed-preview.json')
-
-$body = @{ receiptIds = @('<KNOWN_NON_ATTRIBUTED_RECEIPT_ID>') } |
-  ConvertTo-Json -Depth 3
-$nonAttributedPreview = Invoke-RestMethod `
-  -Uri "$AppUrl/api/etsy/fees/reconcile/payments/preview" `
-  -Method Post `
-  -Headers @{ Authorization = "Bearer $AuthToken" } `
-  -ContentType 'application/json' `
-  -Body $body
-$nonAttributedPreview | ConvertTo-Json -Depth 12 |
-  Set-Content (Join-Path $ReviewDir 'payment-non-attributed-preview.json')
-```
-
-When the controlled diagnostic is available, compare its normalized Payment `gross`, aggregate `fees`, and `net` values for both examples with the corresponding statement order total, Offsite Ads fee row, and VAT row. Record the result in the change record, checking all of the following:
-
-1. signs: Etsy deductions and statement fee/VAT rows are interpreted as positive deductions in the normalized response;
-2. currency: every nested money value is GBP and no mixed currency is accepted;
-3. included fee categories: Payment `fees` includes exactly the normal Etsy categories expected for this account, and does not double-count statement Offsite Ads fee or VAT;
-4. attributed example: statement Offsite fee and VAT are present and the Payment aggregate is consistent;
-5. non-attributed example: statement proves no Offsite Ads charge and the Payment aggregate is still consistent;
-6. totals: gross − fees = net within an absolute tolerance of **at most 1 pence (£0.01)** after normalization. This is a fixed rounding tolerance, not a percentage; stop for any difference greater than 1 pence.
-
-If the diagnostic is unavailable, or any comparison is uncertain, leave the gate false, keep the Payment result observe-only, and continue with statement evidence/manual review. **The shipped UI/API do not currently satisfy this prerequisite, so `ETSY_PAYMENT_FEES_VALIDATED` must remain `false`. Enable `ETSY_PAYMENT_FEES_VALIDATED=true` only after the controlled diagnostic exists and signs, currency, included categories, and totals agree for both examples.** Restart the server after changing the flag and record who approved the validation.
+The optional Payment preview remains for diagnostics. Old clients calling Payment apply receive a read-only result. The validation flag is ignored, even if a prior deployment set it to true. Historical `PAYMENT_SYNCED` data remains distinguishable from verified orders.
 
 ## 4. Disposable migration/data-preservation check
 
@@ -132,13 +88,9 @@ GROUP BY "saleChannel", "etsyFeeReconciliationStatus"
 ORDER BY "saleChannel", "etsyFeeReconciliationStatus";
 ```
 
-The expected result after migration only is:
+When upgrading an existing reconciliation database, the ledger migration preserves row counts, fees, net revenue, margin, verification statuses and sources. All existing sales have a null `etsyLedgerNextCheckAt`. Confirm that no historical checks were queued. A database predating reconciliation also needs the earlier migrations, which initially assigned Etsy sales to `PENDING` and direct and fair sales to `NOT_APPLICABLE`.
 
-- `sales`, `fees`, `net_revenue`, and `margin` are byte-for-byte/numerically identical before and after;
-- Etsy rows are `PENDING`;
-- direct and fair rows are `NOT_APPLICABLE`.
-
-Deploy **all pending migrations**, including both Etsy reconciliation migrations; do not manually select only these two migration directories. The migration command belongs only on the disposable URL, never on production during this runbook:
+Deploy **all pending migrations** on the disposable database. Use only its connection URLs for this rehearsal.
 
 ```powershell
 $env:DATABASE_URL = '<DISPOSABLE_RUNTIME_DATABASE_URL>'
@@ -167,7 +119,7 @@ This local exercise verifies the migration behavior on representative data. Prod
 
 ## 5. Chronological monthly statement previews
 
-Prepare the Etsy CSV export for every complete month from **2022-01 through the latest complete month**, in chronological order, and keep it outside the repository. Genuine Etsy exports may use a `Title` column instead of `Description`, pound-prefixed money such as `£4.80`, and `--` for an empty money cell; the application accepts those forms directly while retaining its GBP, penny-precision, and reversal checks. Upload the source CSV as downloaded: do not open and resave it in Excel or another editor, and do not overwrite it with a sanitized or reformatted copy. If a separate sanitized copy is required by policy, create it outside the repository without changing the original and keep the source month/name traceable. Do not skip a month silently. Do not rename a file in a way that loses the source month; the application uses the explicit month selector.
+For an exception, use the original monthly Etsy statement for the affected period and any earlier month containing a related charge. For a separately approved historical backfill, work through the agreed complete months in chronological order. Keep the files outside the repository. Genuine Etsy exports may use a `Title` column instead of `Description`, pound-prefixed money such as `£4.80`, and `--` for an empty money cell; the application accepts those forms directly while retaining its GBP, penny-precision, and reversal checks. Upload the source CSV as downloaded: do not open and resave it in Excel or another editor, and do not overwrite it with a sanitized or reformatted copy. If a separate sanitized copy is required by policy, create it outside the repository without changing the original and keep the source month/name traceable. Do not skip a month silently. Do not rename a file in a way that loses the source month; the application uses the explicit month selector.
 
 For each month, use the UI's **Statement month**, **Statement CSV file**, and **Preview statement** controls, or run the equivalent no-write request:
 
@@ -272,13 +224,19 @@ $applied | ConvertTo-Json -Depth 12 |
 
 Apply is atomic per statement transaction. It updates only unambiguous local Etsy sale groups and the local `EtsyStatementImport` summary. A malformed CSV is rejected with HTTP 400 and performs no writes to `Sale` or `EtsyStatementImport` (and no financial writes).
 
-Payment apply is separate. It must use the latest Payment preview fingerprint and must remain disabled/observe-only until the validation gate is approved. A response with `applied: false` is a no-write result, not proof that itemized Offsite attribution is known.
+The Payment endpoint only checks processing data. The CSV workflow uses its own preview fingerprint and explicit apply action.
 
 ## 8. Stale previews, duplicate imports, and manual review
 
+### Original statement needed (`409 STATEMENT_PREREQUISITE_REQUIRED`)
+
+A credit for an order awaiting or carrying a ledger check may need evidence from a previous monthly statement. The response identifies the affected orders. No sales, check schedules or statement records are changed. Find each original Offsite Ads charge in Etsy, apply the relevant statement first, then preview the unmodified credit file again. The revision checkbox cannot authorise a credit without its original statement.
+
+If the original file is reported as a duplicate and the order is still missing its original charge, stop and check the saved import with the data owner. This can happen if the file was applied before the order existed locally. Re-uploading the same file does not attach it to a later sale. Do not edit a statement to bypass duplicate detection.
+
 ### Stale preview (`409 RECONCILIATION_CONFLICT`)
 
-A selected file or month change only invalidates/clears the statement preview in the UI; filename and month are not themselves inputs to the server reconciliation fingerprint. The server fingerprint covers normalized evidence and the current sale snapshots, so changed evidence or sale state/concurrent apply can produce HTTP 409. Treat HTTP 409 as a safety stop: do not retry the old body. Discard the old preview, reload the status summary, upload/select the unchanged source again, preview again, recopy review IDs, and repeat the approval comparison.
+Selecting a different file or month clears the local preview. The server checks the statement month, normalised evidence and current sale snapshots. A new ledger result, CSV or manual edit can invalidate an outstanding preview. Discard a stale preview, refresh the counts and preview the original file again before confirming the amounts.
 
 ### Duplicate statement (`duplicate: true`)
 
@@ -290,15 +248,15 @@ Re-importing the same normalized statement checksum returns the saved summary an
 
 ### Statement revision
 
-If a new file changes an already `STATEMENT_VERIFIED` order, first preview without revision permission. If the service reports a revision conflict, confirm the revision in the UI (or set `allowStatementRevision = $true` only after data-owner review), then preview again. Send the same `allowStatementRevision` value with apply. Review the old/new evidence and totals before approval; never force a revision to clear a discrepancy.
+If a CSV contradicts a previously verified statement or ledger charge, including its VAT, preview it without revision permission first. An absent ad row can reduce a saved charge to zero. Inspect the original statement before confirming the revision. Use the checkbox to confirm, preview again and review the differences before applying. API clients must pass `allowStatementRevision: true` on both the new preview and the apply request. The same protection applies while a previously verified ledger charge awaits a recheck.
 
 ## 9. Resolve an exceptional Etsy Sale manually
 
-Use the monthly Etsy statement whenever it contains authoritative order-level evidence. The statement workflow remains the normal path for a genuine Etsy receipt: it proves Offsite Ads attribution (or its absence), applies the exact statement fee/VAT rows, and keeps the statement import as provenance. Use manual resolution only for an exception the statement cannot safely establish, such as an in-person sale recorded as Etsy with a placeholder order ID (`1`), a genuine receipt with a wrong local ID, a missing/malformed statement row, or a receipt that the Payment API cannot safely return or normalize.
+Use the statement for genuine Etsy orders that the ledger cannot resolve. Use manual resolution when the statement cannot settle the issue, for example a placeholder order number, an incorrect receipt ID or a malformed row.
 
-Payment data cannot establish itemized Offsite Ads attribution. Its values are aggregate gross/fees/net diagnostics, not a receipt-level Offsite charge. Keep `ETSY_PAYMENT_FEES_VALIDATED=false` unless the separate two-example validation gate is approved; use statement evidence or this explicit manual workflow for the individual Sale.
+A Payment processing amount by itself cannot establish Offsite Ads attribution. Use itemised evidence or the explicit manual workflow for the individual sale.
 
-Open **Sales**, expand an unresolved Etsy row, and choose **Resolve Etsy sale**. The action is unavailable for Direct/Fair rows and for `STATEMENT_VERIFIED` or `MANUALLY_VERIFIED` rows. Choose exactly one mode:
+Open **Sales**, expand an unresolved Etsy row, and choose **Resolve Etsy sale**. The action is unavailable for Direct/Fair rows and for `LEDGER_VERIFIED`, `STATEMENT_VERIFIED` or `MANUALLY_VERIFIED` rows. Choose exactly one mode:
 
 1. **This was not an Etsy sale** — choose Direct or Fair. This is the correct path for a placeholder such as order ID `1` when the transaction was in person. The complete local receipt group is reclassified, the Etsy receipt ID is cleared, every standard Etsy fee component and total `etsyFees` become zero, Offsite/Payment evidence is cleared, status becomes `NOT_APPLICABLE`, and source becomes `MANUAL`. Net revenue is recomputed as `grossRevenue + postageCharged - packagingOverhead`; margin is recomputed as `netRevenue - totalCost - postageCost`. Revenue, postage, packaging, stock consumption, and total cost are not changed. Add an optional note describing the evidence.
 2. **Correct the Etsy receipt ID** — enter the corrected numeric Etsy ID. It must contain at least six digits, be safe for Etsy/JavaScript integer handling, and not collide with another exact or suffixed receipt group. This mode preserves financial values but clears stale attribution, Payment aggregates, statement link, source, and timestamp, and returns the group to `PENDING`. Use manual verification or reclassification instead when authoritative evidence is already stored.
@@ -308,15 +266,15 @@ All three modes operate on the full local receipt group. An exact base ID and it
 
 The modal always uses **Preview → Confirm**. Preview rebuilds the complete group from current database values and shows affected-row count, old/new receipt-level fee, net revenue and margin totals, row-level before/after values, and warnings for cleared evidence or channel changes; it performs no writes. Confirm is enabled only for the unchanged preview fingerprint. Any form change invalidates the preview, and a `409` stale/conflict response requires discarding it and previewing again. Apply recalculates inside one transaction, compares every row's `id + updatedAt`, and commits all group rows or none. Cancel, validation errors, stale previews, collisions, and failed transactions do not write partial financial state.
 
-`STATEMENT_VERIFIED` is immutable through manual resolution: the action is hidden and the service rejects any group containing one without writes. `MANUALLY_VERIFIED` is also protected from manual resolution and Payment reconciliation. An explicitly reviewed statement may supersede a manual result through the normal statement Preview → Apply flow; the preview must show the change and the manual note is retained as historical context.
+`STATEMENT_VERIFIED` and `LEDGER_VERIFIED` are protected from manual resolution. The action is hidden and the service rejects any group containing one without writes. `MANUALLY_VERIFIED` is also protected from manual resolution and Payment reconciliation. An explicitly reviewed statement may supersede a manual result through the normal statement Preview → Apply flow; the preview must show the change and the manual note is retained as historical context.
 
 ### Verification-status filter
 
-Use the Sales **Verification status** dropdown to find work without changing the date/search scope. `Needs verification` is the combined population `PENDING + PAYMENT_SYNCED + MANUAL_REVIEW`; the exact options include Pending, Payment synced, Manual review, Statement verified, Manually verified, and Not applicable. The selected value is sent to both the Sales list and Sales summary endpoints, so rows and totals describe the same population; after a resolution the row may disappear while the selected filter remains. The Etsy reconciliation status summary counts Etsy Sales only, so Direct/Fair rows cannot inflate the unresolved Etsy count.
+Use **Verification status** in Sales to preserve date and search filters while reviewing a subset. **Needs verification** includes `PENDING`, `PAYMENT_SYNCED` and `MANUAL_REVIEW`. **Verified by Etsy ledger** identifies automatically checked sales. Statement and manual verification are separate final statuses. The list and summary apply the same filter, and counts include only Etsy sales.
 
 ### Backup, migration, and rollback order
 
-For any production rollout, obtain explicit owner authorization first. Immediately before the authorized action, record the provider's PITR/recovery-point timestamp and take the normal JSON backup; the JSON export is supplemental and does not replace provider recovery because it omits `EtsyStatementImport` and has no restore command. Verify the disposable migration exercise and all pending migrations before production. Apply the additive migration through the existing Render startup migration command **before** deploying application code that references `MANUALLY_VERIFIED`, `MANUAL`, or `etsyManualResolutionNote`; this migration has no data backfill. Then deploy the compatible application, perform read-only status/smoke checks, and only afterward follow the separate statement/manual approval gate. Never run a migration against a production URL during an unapproved check.
+For any production rollout, obtain explicit owner authorization first. Immediately before the authorized action, record the provider's PITR/recovery-point timestamp and take the normal JSON backup; the JSON export is supplemental and does not replace provider recovery because it omits `EtsyStatementImport` and has no restore command. Verify the disposable migration exercise and all pending migrations before production. The existing Render startup migration command must apply all pending migrations, including `20270101151000_etsy_ledger_verification`, **before** starting application code that uses the new columns or enum values. This upgrade queues no historical work. Then deploy the compatible application, perform read-only status/smoke checks, and only afterward follow the separate statement/manual approval gate. Never run a migration against a production URL during an unapproved check.
 
 If a preview is malformed, stale, contradictory, or unexpectedly broad, abort without applying it. There is no application-level rollback endpoint. If an authorized apply has already committed incorrect values, stop further reconciliation, preserve the preview/apply response, fingerprint, checksum, backup name, and approval, and obtain explicit provider-owner approval for restore to the pre-apply backup or PITR point. A provider restore may undo unrelated writes; after it, rerun the migration-preservation queries and monthly totals/status checks. Do not reverse `etsyFees`, `netRevenue`, `margin`, Offsite fields, or status rows with ad hoc SQL.
 
@@ -337,7 +295,8 @@ There is no application-level rollback endpoint. If a preview is malformed, stal
 
 ## 12. Production boundary for this task
 
-This runbook was written and verified without accessing Etsy, a production database, a live receipt, or a statement. No migration, backup, backfill, Payment apply, or statement apply was performed by this task. Production execution remains a separately approved operator action.
+Keep synthetic test runs and production operations separate. This document does not grant permission to deploy, migrate production, apply historical statements or change existing financial records.
+
 ## 13. Production recovery prerequisite
 
 Before any production reconciliation or migration, the database provider must have point-in-time recovery (PITR) enabled and a verified recovery-point timestamp recorded immediately before the authorized action. The repository's `npm run db:backup` JSON export is supplemental only: it is incomplete (it omits `EtsyStatementImport`) and has no restore procedure, so it does not satisfy this mandatory provider backup/PITR gate.

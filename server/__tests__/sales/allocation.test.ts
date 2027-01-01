@@ -238,6 +238,41 @@ describe('Stock Allocation', () => {
   });
 
   describe('allocateStockForVariantRequirement', () => {
+    it('keeps invalid mappings restricted even when their lots have stock', async () => {
+      const lot = { id: 'lot', remaining: 4, unitCost: 1, receivedAt: new Date(), expiresAt: null };
+      mockPrisma.hamperVariantMapping.findMany.mockResolvedValue([
+        { category: { name: 'Ribbon' }, product: {
+          id: 'old', name: 'Old', categoryId: 'cat', isActive: false, lots: [lot],
+        } },
+        { category: { name: 'Ribbon' }, product: {
+          id: 'moved', name: 'Moved', categoryId: 'other', isActive: true, lots: [{ ...lot, id: 'other-lot' }],
+        } },
+      ]);
+      const result = await allocateStockForVariantRequirement('v', 'cat', 1, 'FIFO');
+      expect(result).toMatchObject({ fulfilled: false, allocations: [], totalCost: 0 });
+      expect(mockPrisma.componentCategory.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('counts a shared lot once and handles thousandths across priorities', async () => {
+      const lot = { id: 'one', remaining: 0.1, unitCost: 1, receivedAt: new Date(), expiresAt: null };
+      const mapping = {
+        category: { name: 'Ribbon' }, categoryId: 'cat', priority: 1,
+        product: { id: 'p1', name: 'Blue', categoryId: 'cat', isActive: true, lots: [lot] },
+      };
+      mockPrisma.hamperVariantMapping.findMany.mockResolvedValue([
+        mapping,
+        { ...mapping, priority: 2, product: {
+          id: 'p2', name: 'White', categoryId: 'cat', isActive: true, lots: [lot, { ...lot, id: 'two', remaining: 0.2 }],
+        } },
+      ]);
+      const full = await allocateStockForVariantRequirement('v', 'cat', 0.1 + 0.2, 'FIFO');
+      expect(full.fulfilled).toBe(true);
+      expect(full.allocations.map(a => [a.lotId, a.quantity])).toEqual([['one', 0.1], ['two', 0.2]]);
+      const short = await allocateStockForVariantRequirement('v', 'cat', 0.301, 'FIFO');
+      expect(short.fulfilled).toBe(false);
+      expect(short.allocations).toEqual(full.allocations);
+    });
+
     it('falls back to category-wide allocation when no mappings exist', async () => {
       mockPrisma.hamperVariantMapping.findMany.mockResolvedValue([]);
       mockPrisma.componentCategory.findUnique.mockResolvedValue({
@@ -270,6 +305,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -284,6 +320,7 @@ describe('Stock Allocation', () => {
           priority: 2,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-grey',
             name: 'Grey Rattle',
             lots: [
@@ -310,6 +347,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -324,6 +362,7 @@ describe('Stock Allocation', () => {
           priority: 2,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-grey',
             name: 'Grey Rattle',
             lots: [
@@ -354,6 +393,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [], // No stock
@@ -366,6 +406,7 @@ describe('Stock Allocation', () => {
           priority: 2,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-grey',
             name: 'Grey Rattle',
             lots: [
@@ -392,6 +433,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -406,6 +448,7 @@ describe('Stock Allocation', () => {
           priority: 2,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-grey',
             name: 'Grey Rattle',
             lots: [
@@ -432,6 +475,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -459,6 +503,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -483,6 +528,7 @@ describe('Stock Allocation', () => {
           priority: 1,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-blue',
             name: 'Blue Rattle',
             lots: [
@@ -497,6 +543,7 @@ describe('Stock Allocation', () => {
           priority: 2,
           category: { id: 'cat-1', name: 'Rattle' },
           product: {
+            isActive: true, categoryId: 'cat-1',
             id: 'prod-grey',
             name: 'Grey Rattle',
             lots: [

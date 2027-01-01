@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   etsy,
   type EtsyFeeReconciliationPreview,
-  type EtsyPaymentFeeApplyResult,
   type EtsyPaymentFeePreview,
   type EtsyFeeReconciliationApplyResult,
   type EtsyFeeReconciliationStatusCounts,
@@ -22,6 +21,12 @@ function isConflict(error: unknown): error is ApiError {
     (error instanceof ApiError || (typeof error === 'object' && error !== null && 'status' in error))
     && (error as { status?: unknown }).status === 409
   )
+}
+
+function needsOriginalStatement(error: ApiError): boolean {
+  const { body } = error
+  return typeof body === 'object' && body !== null && 'code' in body
+    && body.code === 'STATEMENT_PREREQUISITE_REQUIRED'
 }
 
 async function readFileText(file: File): Promise<string> {
@@ -45,10 +50,10 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
   const [summaryError, setSummaryError] = useState<string | null>(null)
   const summaryPendingCount = useRef(0)
   const summaryRequestVersion = useRef(0)
+  const summaryInFlight = useRef<Promise<SummaryResponse | null> | null>(null)
 
   const [paymentPreview, setPaymentPreview] = useState<EtsyPaymentFeePreview | null>(null)
-  const [paymentResult, setPaymentResult] = useState<EtsyPaymentFeeApplyResult | null>(null)
-  const [paymentLoadingAction, setPaymentLoadingAction] = useState<Action>(null)
+  const [paymentLoading, setPaymentLoading] = useState(false)
   const [paymentError, setPaymentError] = useState<string | null>(null)
 
   const [statementPreview, setStatementPreview] = useState<EtsyFeeReconciliationPreview | null>(null)
@@ -61,7 +66,7 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
   const [statementError, setStatementError] = useState<string | null>(null)
   const statementSelectionVersion = useRef(0)
 
-  const loadSummary = useCallback(async () => {
+  const fetchSummary = useCallback(async () => {
     const requestVersion = ++summaryRequestVersion.current
     summaryPendingCount.current += 1
     setSummaryLoading(true)
@@ -83,15 +88,25 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
     }
   }, [])
 
+  // Background refreshes can share a pending request. A statement write
+  // always starts a fresh read, even if an older one hasn't finished.
+  const loadSummary = useCallback((afterWrite = false) => {
+    if (!afterWrite && summaryInFlight.current) return summaryInFlight.current
+    const request = fetchSummary().finally(() => {
+      if (summaryInFlight.current === request) summaryInFlight.current = null
+    })
+    summaryInFlight.current = request
+    return request
+  }, [fetchSummary])
+
   useEffect(() => {
     void loadSummary()
   }, [loadSummary])
 
   const previewPaymentFees = useCallback(async () => {
-    setPaymentLoadingAction('preview')
+    setPaymentLoading(true)
     setPaymentError(null)
     setPaymentPreview(null)
-    setPaymentResult(null)
     try {
       const result = await etsy.previewPaymentFees({ limit: 25 })
       setPaymentPreview(result)
@@ -100,36 +115,9 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
       setPaymentError(errorMessage(previewError, 'Failed to preview Etsy Payment fees'))
       return null
     } finally {
-      setPaymentLoadingAction((current) => (current === 'preview' ? null : current))
+      setPaymentLoading(false)
     }
   }, [])
-
-  const applyPaymentFees = useCallback(async () => {
-    if (!paymentPreview?.fingerprint) return null
-
-    setPaymentLoadingAction('apply')
-    setPaymentError(null)
-    try {
-      const result = await etsy.applyPaymentFees({
-        receiptIds: paymentPreview.receiptIds,
-        fingerprint: paymentPreview.fingerprint,
-      })
-      setPaymentResult(result)
-      setPaymentPreview(null)
-      await loadSummary()
-      onImportComplete()
-      return result
-    } catch (applyError) {
-      if (isConflict(applyError)) {
-        setPaymentPreview(null)
-        setPaymentResult(null)
-      }
-      setPaymentError(errorMessage(applyError, 'Failed to apply Etsy Payment fees'))
-      return null
-    } finally {
-      setPaymentLoadingAction((current) => (current === 'apply' ? null : current))
-    }
-  }, [loadSummary, onImportComplete, paymentPreview])
 
   const clearStatementPreview = useCallback((resetRevision = true) => {
     setStatementPreview(null)
@@ -183,15 +171,18 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
       if (requestVersion !== statementSelectionVersion.current) return null
 
       setStatementPreview(result)
-      const hasRevision = result.changes.some(
-        (change) => change.oldStatus === 'STATEMENT_VERIFIED' && change.outcome !== 'unchanged',
+      const hasRevision = requestedRevisionConfirmation || result.changes.some(change =>
+        (change.oldStatus === 'STATEMENT_VERIFIED' && change.outcome !== 'unchanged')
+        || (change.oldStatus === 'LEDGER_VERIFIED' && change.feeDelta !== 0)
       )
       setStatementRevisionRequired(hasRevision)
       return result
     } catch (previewError) {
       if (requestVersion !== statementSelectionVersion.current) return null
       if (isConflict(previewError)) {
-        setStatementRevisionRequired(true)
+        // Revision consent cannot supply a missing original statement.
+        if (needsOriginalStatement(previewError)) clearStatementPreview()
+        else setStatementRevisionRequired(true)
       }
       setStatementError(errorMessage(previewError, 'Failed to preview Etsy statement fees'))
       return null
@@ -223,20 +214,23 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
         fingerprint: statementPreview.fingerprint,
         ...(requestedRevisionConfirmation ? { allowStatementRevision: true } : {}),
       })
-      if (requestVersion !== statementSelectionVersion.current) {
-        // The apply already committed server-side, so refresh the status counts even
-        // though the selection moved on and the result no longer matches the UI state.
-        await loadSummary()
-        onImportComplete()
-        return result
+      if (requestVersion === statementSelectionVersion.current) {
+        setStatementResult(result)
+        setStatementPreview(null)
+        setStatementRevisionConfirmed(false)
+        setStatementRevisionRequired(false)
       }
 
-      setStatementResult(result)
-      setStatementPreview(null)
-      setStatementRevisionConfirmed(false)
-      setStatementRevisionRequired(false)
-      await loadSummary()
-      onImportComplete()
+      // The write committed even if the file or month changed in the meantime.
+      const counts = loadSummary(true)
+      try {
+        await onImportComplete()
+      } catch {
+        if (requestVersion === statementSelectionVersion.current) {
+          setStatementError('Statement saved. Refresh Sales to see the latest figures.')
+        }
+      }
+      await counts
       return result
     } catch (applyError) {
       if (requestVersion !== statementSelectionVersion.current) return null
@@ -257,8 +251,7 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
     summaryLoading,
     summaryError,
     paymentPreview,
-    paymentResult,
-    paymentLoadingAction,
+    paymentLoading,
     paymentError,
     statementPreview,
     statementResult,
@@ -271,7 +264,6 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
     statementError,
     loadSummary,
     previewPaymentFees,
-    applyPaymentFees,
     setStatementFile: setSelectedStatementFile,
     setStatementMonth: setSelectedStatementMonth,
     previewStatementFees,

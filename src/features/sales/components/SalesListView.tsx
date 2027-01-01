@@ -1,5 +1,5 @@
 import {
-  ArrowPathRoundedSquareIcon,
+  ArrowDownTrayIcon,
   ChartBarIcon,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -85,27 +85,27 @@ export default function SalesListView({
   // List View (default)
   return (
     <div className="space-y-4">
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xl font-semibold">Sales</h2>
-        <div className="flex gap-2">
+        <button
+          onClick={() => setShowSummary(!showSummary)}
+          className={`ml-auto p-2 rounded-lg ${showSummary ? 'bg-primary-100 text-primary-700' : 'bg-gray-100 text-gray-600'}`}
+          title="Toggle summary"
+          aria-pressed={showSummary}
+        >
+          <ChartBarIcon className="h-5 w-5" />
+        </button>
+        <div className="flex w-full gap-2 text-sm sm:w-auto sm:text-base">
           <button
             onClick={() => setShowEtsyOrdersPanel(true)}
-            className="btn-secondary flex items-center gap-1"
-            title="Import pending Etsy orders"
+            className="btn-primary flex min-h-11 flex-1 items-center justify-center gap-2 px-2 sm:flex-none sm:px-4"
           >
-            <ArrowPathRoundedSquareIcon className="h-5 w-5" />
-            Etsy Sync
-          </button>
-          <button
-            onClick={() => setShowSummary(!showSummary)}
-            className={`p-2 rounded-lg ${showSummary ? 'bg-primary-100 text-primary-700' : 'bg-gray-100 text-gray-600'}`}
-            title="Toggle summary"
-          >
-            <ChartBarIcon className="h-5 w-5" />
+            <ArrowDownTrayIcon className="hidden h-5 w-5 min-[390px]:block" />
+            Import Etsy orders
           </button>
           <button
             onClick={() => setViewMode('record')}
-            className="btn-primary flex items-center gap-1"
+            className="btn-secondary flex min-h-11 items-center justify-center gap-1 px-3 sm:px-4"
           >
             <PlusIcon className="h-5 w-5" />
             Record Sale

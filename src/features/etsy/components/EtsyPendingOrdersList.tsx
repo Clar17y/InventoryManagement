@@ -1,101 +1,113 @@
 import { ShoppingBagIcon } from '@heroicons/react/24/outline'
-import type { EtsyPendingOrder } from '../../../lib/api'
 import { formatCurrency } from '../../../lib/formatting'
+import { maxPostage, type useOrderImports, validPostage } from '../hooks/useOrderImports'
+import EtsyOrderIssue from './EtsyOrderIssue'
 
-export default function EtsyPendingOrdersList({
-  pendingOrders,
-  selectedOrders,
-  toggleOrderSelection,
-  orderPostageCosts,
-  updateOrderPostageCost,
-  handleImportOrder,
-  importingSelected,
-  importingOrderId,
-}: {
-  pendingOrders: EtsyPendingOrder[]
-  selectedOrders: Set<number>
-  toggleOrderSelection: (receiptId: number) => void
-  orderPostageCosts: Record<number, string>
-  updateOrderPostageCost: (receiptId: number, value: string) => void
-  handleImportOrder: (receiptId: number) => void
-  importingSelected: boolean
-  importingOrderId: number | null
+export default function EtsyPendingOrdersList({ imports, busy }: {
+  imports: ReturnType<typeof useOrderImports>
+  busy: boolean
 }) {
+  const { pending, operation, historical, substitutions, updateOrder, importOrders } = imports
+  if (!pending.length) {
+    return (
+      <div className="text-center py-8 text-gray-500">
+        <ShoppingBagIcon className="h-12 w-12 mx-auto mb-2 text-gray-300" />
+        <p className="mb-1">No pending orders</p>
+        <p className="text-sm">New Etsy orders will appear here for import.</p>
+      </div>
+    )
+  }
+
+  const sorted = [...pending].sort((a, b) => Number(!!b.issue) - Number(!!a.issue))
   return (
     <div className="space-y-3">
-      {pendingOrders.length === 0 ? (
-        <div className="text-center py-8 text-gray-500">
-          <ShoppingBagIcon className="h-12 w-12 mx-auto mb-2 text-gray-300" />
-          <p className="mb-1">No pending orders</p>
-          <p className="text-sm">New Etsy orders will appear here for import.</p>
-        </div>
-      ) : (
-        pendingOrders.map((order) => (
-          <div key={order.receiptId} className="border rounded-lg p-4 space-y-3">
-            <div className="flex justify-between items-start">
-              <div className="flex items-start gap-3 min-w-0">
+      {sorted.map(row => {
+        const { order, selected, issue, postage } = row
+        const { receiptId } = order
+        const recorded = issue?.code === 'already_imported'
+        const invalid = !validPostage(postage)
+        const locked = busy || (!!substitutions && substitutions.receiptId !== receiptId)
+        return (
+          <article
+            key={receiptId} id={`etsy-order-${receiptId}`} tabIndex={-1} aria-label={`Order #${receiptId}`}
+            className={`scroll-mt-48 border rounded-lg p-3 space-y-3 break-words ${issue ? 'border-amber-400' : 'border-gray-200'}`}
+          >
+            <div className="flex justify-between items-start gap-2">
+              <label className="flex items-start gap-2 min-w-0">
                 <input
                   type="checkbox"
-                  checked={selectedOrders.has(order.receiptId)}
-                  onChange={() => toggleOrderSelection(order.receiptId)}
-                  aria-label={`Select order ${order.receiptId}`}
+                  disabled={busy || !!substitutions || recorded}
+                  checked={!!selected && !recorded}
+                  onChange={() => updateOrder(receiptId, { selected: !selected })}
+                  aria-label={`Select order ${receiptId}`}
                   className="mt-1 rounded border-gray-300"
                 />
-                <div className="min-w-0">
-                  <div className="font-medium text-gray-900">Order #{order.receiptId}</div>
-                  <div className="text-xs text-gray-500 truncate">
-                    {order.buyerName} • {new Date(order.createdAt).toLocaleDateString()}
-                  </div>
-                </div>
-              </div>
-              <div className="text-right">
+                <span className="min-w-0">
+                  <span className="block font-medium text-gray-900">Order #{receiptId}</span>
+                  <span className="block text-xs text-gray-500 truncate">
+                    {order.buyerName} • {new Date(order.createdAt).toLocaleDateString('en-GB')}
+                  </span>
+                </span>
+              </label>
+              <div className="text-right shrink-0">
                 <div className="font-medium">{formatCurrency(order.grandTotal)}</div>
-                <div className="text-xs text-gray-500">Subtotal: {formatCurrency(order.subtotal)}</div>
+                <div className="text-xs text-gray-500">Subtotal {formatCurrency(order.subtotal)}</div>
               </div>
             </div>
-
-            {/* Items */}
-            <div className="space-y-1 border-t pt-2">
-              {order.items.map((item, idx) => {
-                const displayTitle = item.variantName ? `${item.title} - ${item.variantName}` : item.title
-                return (
-                  <div key={idx} className="flex justify-between text-sm">
-                    <span className="truncate max-w-[200px]" title={displayTitle}>
-                      {item.quantity}× {displayTitle}
-                    </span>
-                    <span className="text-gray-600">{formatCurrency(item.price)}</span>
-                  </div>
-                )
-              })}
-            </div>
-
-            {/* Postage Cost Input */}
-            <div className="flex items-center gap-3">
-              <label className="text-sm text-gray-600 whitespace-nowrap">Actual postage cost:</label>
-              <div className="flex items-center gap-1">
-                <span className="text-gray-500">£</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={orderPostageCosts[order.receiptId] || ''}
-                  onChange={(e) => updateOrderPostageCost(order.receiptId, e.target.value)}
-                  className="input w-24 text-sm py-1"
-                  placeholder="0.00"
-                />
+            <ul className="space-y-1 border-t pt-2">
+              {order.items.map(item => (
+                <li key={item.transactionId} className="flex justify-between gap-2 text-sm">
+                  <span className="min-w-0">{item.quantity}× {item.title}{item.variantName && ` – ${item.variantName}`}</span>
+                  <span className="text-gray-600">{formatCurrency(item.price)}</span>
+                </li>
+              ))}
+            </ul>
+            <label className={recorded ? 'hidden' : 'flex flex-wrap items-center gap-2 text-sm text-gray-700'}>
+              Actual postage (£)
+              <input
+                type="number" inputMode="decimal" step="0.01" min="0" max={maxPostage} required
+                value={postage} disabled={busy} aria-invalid={invalid}
+                aria-describedby={invalid ? `postage-help-${receiptId}` : undefined}
+                aria-label={`Actual postage for order ${receiptId} (£)`}
+                onChange={event => updateOrder(receiptId, { postage: event.target.value, edited: true })}
+                className="input max-w-36 text-sm min-h-11"
+              />
+              {invalid && (
+                <span id={`postage-help-${receiptId}`} role="alert" className="text-red-700">
+                  Enter £0 to {formatCurrency(maxPostage)} with up to two decimal places.
+                </span>
+              )}
+            </label>
+            {recorded ? (
+              <div className="space-y-2 rounded-lg bg-blue-50 p-3 text-sm text-blue-900">
+                <p>This order is already in Sales. Refresh to remove it from pending orders.</p>
+                <button type="button" disabled={locked} className="btn-secondary min-h-11" onClick={imports.refresh}>
+                  Refresh pending orders
+                </button>
               </div>
+            ) : issue ? (
+              <EtsyOrderIssue
+                receiptId={receiptId}
+                issue={issue}
+                historical={historical}
+                singleItem={order.items.length === 1 ? order.items[0] : undefined}
+                disabled={locked}
+                invalidPostage={invalid}
+                substitutions={substitutions?.receiptId === receiptId ? substitutions : undefined}
+                onChange={imports.setSubstitutions}
+                onRetry={overrides => importOrders(row, overrides)}
+              />
+            ) : (
               <button
-                onClick={() => handleImportOrder(order.receiptId)}
-                disabled={importingSelected || importingOrderId === order.receiptId}
-                className="btn-primary text-sm py-1 ml-auto"
+                onClick={() => importOrders(row)} disabled={locked || invalid}
+                className="btn-primary w-full text-sm"
               >
-                {importingOrderId === order.receiptId ? 'Importing...' : 'Import as Sale'}
+                {operation === receiptId ? 'Importing…' : historical ? 'Import without reducing stock' : 'Import as Sale'}
               </button>
-            </div>
-          </div>
-        ))
-      )}
+            )}
+          </article>
+        )
+      })}
     </div>
   )
 }
-

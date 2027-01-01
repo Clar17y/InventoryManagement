@@ -20,101 +20,74 @@ export default function OverrideEditor({
   onSave: (lots: LotOverride[]) => void
   onCancel: () => void
 }) {
-  const [selection, setSelection] = useState<Record<string, number>>(() => {
-    const initial: Record<string, number> = {}
-    initialSelection.forEach((s) => {
-      initial[s.lotId] = s.quantity
-    })
-    return initial
+  const [selection, setSelection] = useState<Record<string, string>>(() =>
+    Object.fromEntries(initialSelection.map(pick => [pick.lotId, String(pick.quantity)]))
+  )
+
+  const rows = availableLots.map(lot => {
+    const value = selection[lot.id] ?? ''
+    const quantity = Number(value)
+    const invalid = quantity < 0 || quantity > Number(lot.remaining) ||
+      !Number.isFinite(quantity) || Math.round(quantity * 1000) / 1000 !== quantity
+    return { lot, value, quantity, invalid }
   })
+  const total = rows.reduce((sum, row) => sum + Math.round(row.quantity * 1000), 0)
+  const fulfilled = !rows.some(row => row.invalid) && total === Math.round(quantityRequired * 1000)
 
-  const totalSelected = Object.values(selection).reduce((sum, qty) => sum + qty, 0)
-  const isFulfilled = totalSelected >= quantityRequired
-
-  const handleQuantityChange = (lotId: string, quantity: number) => {
-    if (quantity <= 0) {
-      const newSelection = { ...selection }
-      delete newSelection[lotId]
-      setSelection(newSelection)
-    } else {
-      setSelection({ ...selection, [lotId]: quantity })
-    }
+  function handleSave() {
+    if (!fulfilled) return
+    onSave(rows.filter(row => row.quantity > 0).map(({ lot, quantity }) => ({
+      lotId: lot.id,
+      productName: lot.productName,
+      quantity,
+      unitCost: Number(lot.unitCost),
+      maxAvailable: Number(lot.remaining),
+    })))
   }
 
-  const handleSave = () => {
-    const lots: LotOverride[] = availableLots
-      .filter((lot) => (selection[lot.id] ?? 0) > 0)
-      .map((lot) => ({
-        lotId: lot.id,
-        productName: lot.productName,
-        quantity: selection[lot.id] ?? 0,
-        unitCost: Number(lot.unitCost),
-        maxAvailable: Number(lot.remaining),
-      }))
-    onSave(lots)
-  }
-
-  if (loading) {
+  const cancel = <button type="button" onClick={onCancel} className="btn-secondary text-sm">Cancel</button>
+  if (loading || !availableLots.length) {
     return (
-      <div className="mt-2 p-3 bg-gray-50 rounded-lg text-center text-gray-500">
-        Loading available lots...
-      </div>
-    )
-  }
-
-  if (availableLots.length === 0) {
-    return (
-      <div className="mt-2 p-3 bg-red-50 rounded-lg">
-        <p className="text-sm text-red-700">No stock available in this category</p>
-        <button onClick={onCancel} className="mt-2 text-sm text-gray-600 hover:text-gray-800">
-          Cancel
-        </button>
+      <div className="mt-2 p-3 bg-gray-50 rounded-lg space-y-2">
+        <p role="status">{loading ? 'Loading available lots…' : 'No stock available in this category'}</p>
+        {cancel}
       </div>
     )
   }
 
   return (
-    <div className="mt-2 p-3 bg-info-50 rounded-lg space-y-3">
-      <div className="flex justify-between items-center">
+    <div className="mt-2 p-2 bg-info-50 rounded-lg space-y-3">
+      <div className="flex flex-wrap justify-between items-center">
         <span className="font-medium text-sm">Select lots for {categoryName}</span>
-        <span className={`text-sm ${isFulfilled ? 'text-green-600' : 'text-red-600'}`}>
-          {totalSelected} / {quantityRequired} required
+        <span className={`text-sm ${fulfilled ? 'text-green-700' : 'text-red-700'}`} aria-live="polite">
+          {total / 1000} / {quantityRequired} required
         </span>
       </div>
-
       <div className="space-y-2 max-h-48 overflow-y-auto">
-        {availableLots.map((lot) => (
-          <div key={lot.id} className="flex items-center gap-2 bg-white p-2 rounded text-sm">
-            <div className="flex-1">
-              <div className="font-medium">{lot.productName}</div>
-              <div className="text-xs text-gray-500">
-                {formatUnitCost(lot.unitCost, 'unit')} • {Number(lot.remaining).toFixed(1)} available
-                {lot.expiresAt && ` • Exp: ${new Date(lot.expiresAt).toLocaleDateString()}`}
-              </div>
-            </div>
+        {rows.map(({ lot, value, invalid }, index) => (
+          <label key={lot.id} className="flex flex-wrap items-center gap-2 bg-white p-2 rounded text-sm">
+            <span className="flex-1 min-w-24">
+              <span className="block font-medium break-words">{lot.productName}</span>
+              <span className="text-xs text-gray-600">
+                {formatUnitCost(lot.unitCost, 'unit')} • {Number(lot.remaining)} available
+                {lot.expiresAt && ` • Expires ${new Date(lot.expiresAt).toLocaleDateString('en-GB')}`}
+              </span>
+            </span>
             <input
-              type="number"
-              min="0"
-              max={Number(lot.remaining)}
-              step="0.1"
-              value={selection[lot.id] || ''}
-              onChange={(e) => handleQuantityChange(lot.id, parseFloat(e.target.value) || 0)}
-              placeholder="0"
-              className="input w-20 text-sm"
+              type="number" inputMode="decimal" min="0" max={Number(lot.remaining)} step="0.001"
+              aria-label={`Quantity of ${lot.productName}, lot ${index + 1}`} aria-invalid={invalid}
+              value={value}
+              onChange={event => setSelection({ ...selection, [lot.id]: event.target.value })}
+              placeholder="0" className="input max-w-24 text-sm"
             />
-          </div>
+            {invalid && <span className="text-red-700">Enter 0 to {Number(lot.remaining)}, with up to three decimal places.</span>}
+          </label>
         ))}
       </div>
-
-      <div className="flex gap-2">
-        <button onClick={handleSave} disabled={!isFulfilled} className="btn-primary text-sm flex-1">
-          Apply
-        </button>
-        <button onClick={onCancel} className="btn-secondary text-sm">
-          Cancel
-        </button>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={handleSave} disabled={!fulfilled} className="btn-primary text-sm flex-1">Apply</button>
+        {cancel}
       </div>
     </div>
   )
 }
-

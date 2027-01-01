@@ -251,10 +251,10 @@ describe('Sales', () => {
       });
     });
 
-    it('has Etsy Sync button', async () => {
+    it('labels the Etsy order import action clearly', async () => {
       render(<Sales />);
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: /etsy sync/i })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /import etsy orders/i })).toBeInTheDocument();
       });
     });
 
@@ -601,7 +601,7 @@ describe('Sales', () => {
         } });
       render(<Sales />);
 
-      await user.click(await screen.findByRole('button', { name: /etsy sync/i }));
+      await user.click(await screen.findByRole('button', { name: /import etsy orders/i }));
       expect(await screen.findByText('1 Etsy sales need statement verification')).toBeInTheDocument();
       await user.click(screen.getByText(/Chocolate Lovers/));
       await user.click(screen.getByRole('button', { name: 'Resolve Etsy sale' }));

@@ -421,6 +421,30 @@ describe('etsy API', () => {
       })
     })
 
+    it('keeps order recovery details when parsing a mixed batch', () => {
+      const failure = {
+        receiptId: 678, success: false, code: 'insufficient_stock',
+        shortages: [{
+          key: 'tea-mint', categoryId: 'tea', categoryName: 'Tea', variantId: 'mint',
+          variantName: 'Mint', items: ['Gift bag'], pickRule: 'FIFO', need: 2, have: 0, missing: 2,
+          isProductRestricted: true, reservedForOrder: 1,
+          reservedLots: [{ lotId: 'tea-lot', quantity: 0.125 }],
+          eligibleProducts: [{ productId: 'a', productName: 'Mint', available: 0 }],
+          otherProducts: [{ productId: 'b', productName: 'Lemon', available: 3, unit: 'bags' }],
+          unavailableProducts: [
+            { productName: 'Chai', reason: 'archived' },
+            { productName: 'Coffee', reason: 'different_category' },
+          ],
+        }],
+      }
+      const success = { ...sampleBulk.results[0], warnings: ['Option unmatched'] }
+      const result = etsyOrdersBulkImportResponseSchema.parse({
+        ...sampleBulk, failed: 1, results: [success, failure],
+      })
+      expect(result.results[0]).toEqual(success)
+      expect(result.results[1]).toEqual(failure)
+    })
+
     it('requires fee reconciliation on successful rows but not failed rows', () => {
       const successfulWithoutFees = etsyOrdersBulkImportResponseSchema.safeParse({
         success: true,

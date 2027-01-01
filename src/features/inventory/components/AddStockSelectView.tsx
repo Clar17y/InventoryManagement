@@ -1,4 +1,5 @@
 import type { RefObject } from 'react'
+import { ReceiptPercentIcon } from '@heroicons/react/24/outline'
 import type { PageSize, PaginationMeta } from '#contracts/http/pagination'
 import type { Product } from '../../../lib/api'
 import { formatPrice } from '../../../lib/formatting'
@@ -11,6 +12,7 @@ export default function AddStockSelectView({
   handleHandheldSubmit,
   isProcessingHandheld,
   onUseCamera,
+  onScanReceipt,
   searchQuery,
   setSearchQuery,
   isInitialLoading,
@@ -29,6 +31,7 @@ export default function AddStockSelectView({
   handleHandheldSubmit: () => void
   isProcessingHandheld: boolean
   onUseCamera: () => void
+  onScanReceipt: () => void
   searchQuery: string
   setSearchQuery: (value: string) => void
   isInitialLoading: boolean
@@ -66,7 +69,7 @@ export default function AddStockSelectView({
             }}
             placeholder="Scan with handheld or type barcode..."
             disabled={isProcessingHandheld}
-            className="flex-1 px-4 py-3 border border-primary-300 rounded-xl focus:ring-2 focus:ring-primary-500 focus:border-primary-500 bg-white disabled:opacity-50"
+            className="min-w-0 flex-1 px-4 py-3 border border-primary-300 rounded-xl focus:ring-2 focus:ring-primary-500 focus:border-primary-500 bg-white disabled:opacity-50"
             aria-label="Barcode input for handheld scanner"
           />
           <button
@@ -78,7 +81,7 @@ export default function AddStockSelectView({
             {isProcessingHandheld ? '...' : 'Go'}
           </button>
         </div>
-        <p className="text-xs text-primary-600 mt-2">Ready for handheld scanner - auto-submits on scan</p>
+        <p className="text-xs text-primary-600 mt-2">Select the field to use a handheld scanner.</p>
       </div>
 
       {/* Camera Scanner Button */}
@@ -90,7 +93,16 @@ export default function AddStockSelectView({
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
         </svg>
-        Use Camera
+        Scan barcode with camera
+      </button>
+
+      <button
+        type="button"
+        onClick={onScanReceipt}
+        className="flex w-full items-center justify-center gap-3 rounded-xl border-2 border-primary-200 bg-primary-50 p-4 font-medium text-primary-800 hover:bg-primary-100"
+      >
+        <ReceiptPercentIcon className="h-6 w-6" />
+        Scan receipt
       </button>
 
       <div className="relative">

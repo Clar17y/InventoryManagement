@@ -1,6 +1,7 @@
 import type { FormEvent } from 'react'
 import type { Product } from '../../../lib/api'
 import { formatCurrency } from '../../../lib/formatting'
+import ArchivedCategoryNotice from './ArchivedCategoryNotice'
 
 export default function AddStockDetailsView({
   scanError,
@@ -39,6 +40,13 @@ export default function AddStockDetailsView({
   isSubmitting: boolean
   handleSubmit: (e: FormEvent) => void
 }) {
+  const qty = Number(quantity)
+  const price = Number(costValue)
+  const multiplier = excludesVAT ? 1.2 : 1
+  const total = (costMode === 'total' ? price : price * qty) * multiplier
+  const unitCost = (costMode === 'total' ? price / qty : price) * multiplier
+  const unit = selectedProduct?.unit === 'units' ? 'unit' : selectedProduct?.unit || 'unit'
+
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       {scanError && (
@@ -81,13 +89,16 @@ export default function AddStockDetailsView({
         </div>
       )}
 
+      <ArchivedCategoryNotice product={selectedProduct} />
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
+        <label htmlFor="stock-quantity" className="block text-sm font-medium text-gray-700 mb-1">
           Quantity ({selectedProduct?.unit || 'units'})
         </label>
         <input
           type="number"
-          step="any"
+          id="stock-quantity"
+          inputMode="decimal"
+          step="0.001"
           min="0.001"
           value={quantity}
           onChange={(e) => setQuantity(e.target.value)}
@@ -102,6 +113,7 @@ export default function AddStockDetailsView({
         <div className="flex rounded-lg bg-gray-100 p-1 mb-3">
           <button
             type="button"
+            aria-pressed={costMode === 'total'}
             onClick={() => setCostMode('total')}
             className={`flex-1 py-2 px-3 text-sm font-medium rounded-md transition-colors ${
               costMode === 'total' ? 'bg-white text-primary-700 shadow-sm' : 'text-gray-600 hover:text-gray-900'
@@ -111,6 +123,7 @@ export default function AddStockDetailsView({
           </button>
           <button
             type="button"
+            aria-pressed={costMode === 'unit'}
             onClick={() => setCostMode('unit')}
             className={`flex-1 py-2 px-3 text-sm font-medium rounded-md transition-colors ${
               costMode === 'unit' ? 'bg-white text-primary-700 shadow-sm' : 'text-gray-600 hover:text-gray-900'
@@ -120,10 +133,18 @@ export default function AddStockDetailsView({
           </button>
         </div>
 
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          {costMode === 'total' ? 'Total Cost (£)' : `Cost per ${selectedProduct?.unit || 'unit'} (£)`}
+        <label htmlFor="stock-price" className="block text-sm font-medium text-gray-700 mb-1">
+          {costMode === 'total' ? 'Total Cost (£)' : `Cost per ${unit} (£)`}
         </label>
+        <p className="mb-2 text-sm text-gray-600" id="stock-price-hint">
+          {costMode === 'total'
+            ? 'Enter the amount paid for this whole line on the receipt, after discounts.'
+            : `Enter the price of one ${unit}. We’ll multiply it by the quantity.`}
+        </p>
         <input
+          id="stock-price"
+          aria-describedby="stock-price-hint"
+          inputMode="decimal"
           type="number"
           step="0.0001"
           min="0"
@@ -148,40 +169,18 @@ export default function AddStockDetailsView({
         </label>
 
         {/* Calculated Cost Display */}
-        {quantity && costValue && parseFloat(quantity) > 0 && (
-          <div className="mt-3 p-3 bg-primary-50 rounded-lg">
-            <p className="text-sm text-primary-700">
-              <span className="font-medium">Per {selectedProduct?.unit || 'unit'}:</span>{' '}
-              £{(() => {
-                const qty = parseFloat(quantity)
-                const cost = parseFloat(costValue)
-                let unitCost = costMode === 'total' ? cost / qty : cost
-                if (excludesVAT) unitCost *= 1.2
-                return unitCost.toFixed(4)
-              })()}
-              {excludesVAT && <span className="text-primary-500"> (inc. VAT)</span>}
-            </p>
-            {costMode === 'unit' && (
-              <p className="text-sm text-primary-600 mt-1">
-                <span className="font-medium">Total:</span>{' '}
-                {formatCurrency(
-                  (() => {
-                    const qty = parseFloat(quantity)
-                    const cost = parseFloat(costValue)
-                    let total = cost * qty
-                    if (excludesVAT) total *= 1.2
-                    return total
-                  })()
-                )}
-              </p>
-            )}
+        {costValue && price >= 0 && qty > 0 && Number.isFinite(total) && (
+          <div role="status" className="mt-3 flex flex-wrap justify-between gap-2 rounded-lg bg-primary-50 p-3 text-sm text-primary-900">
+            <span>Per {unit} <strong>£{unitCost.toFixed(4).replace(/(\.\d{2})00$/, '$1')}</strong></span>
+            <span>Total{excludesVAT && ' inc. VAT'} <strong>{formatCurrency(total)}</strong></span>
           </div>
         )}
       </div>
 
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">Expiry Date (optional)</label>
+        <label htmlFor="stock-expiry" className="block text-sm font-medium text-gray-700 mb-1">Expiry Date (optional)</label>
         <input
+          id="stock-expiry"
           type="date"
           value={expiresAt}
           onChange={(e) => setExpiresAt(e.target.value)}

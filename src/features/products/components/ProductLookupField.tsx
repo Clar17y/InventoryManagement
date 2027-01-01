@@ -35,6 +35,11 @@ function ProductLookupPopover({
       id={id}
       role="dialog"
       aria-label="Product results"
+      onMouseDown={event => {
+        // Safari can blur the search field with no relatedTarget before a
+        // button's click. Keep focus on the input for pointer selections.
+        if (event.target instanceof Element && event.target.closest('button')) event.preventDefault()
+      }}
       className="absolute left-0 right-0 z-20 mt-1 max-h-80 overflow-y-auto rounded-lg border border-gray-200 bg-white p-2 shadow-lg"
     >
       {productSearch.isInitialLoading ? (
@@ -85,9 +90,11 @@ export default function ProductLookupField({
   value,
   categoryId,
   onChange,
+  onBarcode,
   disabled = false,
 }: {
   value: Pick<Product, 'id' | 'name'> | null
+  onBarcode?: (code: string) => void
   categoryId?: string
   onChange: (product: Product) => void
   disabled?: boolean
@@ -116,15 +123,24 @@ export default function ProductLookupField({
         <input
           type="search"
           aria-label="Search products"
-          placeholder="Search products..."
+          placeholder={onBarcode ? 'Search or scan barcode' : 'Search products...'}
           value={search}
           aria-expanded={isOpen}
           aria-controls={isOpen ? popoverId : undefined}
           aria-haspopup="dialog"
           onFocus={() => setIsOpen(true)}
-          onChange={(event) => setSearch(event.target.value)}
+          onClick={() => setIsOpen(true)}
+          onChange={event => {
+            setIsOpen(true)
+            setSearch(event.target.value)
+          }}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') {
+            if (event.key === 'Enter' && onBarcode && /^\d+$/.test(search.trim())) {
+              event.preventDefault()
+              setIsOpen(false)
+              setSearch('')
+              onBarcode(search.trim())
+            } else if (event.key === 'Escape') {
               event.preventDefault()
               setIsOpen(false)
             }

@@ -3,10 +3,12 @@ import { z } from 'zod'
 import { prisma } from '../../lib/prisma'
 import {
   inventoryAddLotBodySchema,
+  inventoryAddReceiptBodySchema,
   inventoryProductsQuerySchema,
   inventoryUpdateLotBodySchema,
 } from '#contracts/routes/inventory'
 import { listInventoryProducts } from '../../lib/inventory/productList'
+import { ReceiptError, receiveReceipt, recordReceivedCosts } from '../../lib/inventory/receiveStock'
 
 const router = Router()
 
@@ -116,6 +118,22 @@ router.get('/lots-by-category/:categoryId', async (req, res) => {
   }
 })
 
+// Save reviewed purchase lines together. No images or OCR text enter this API.
+router.post('/receipts', async (req, res) => {
+  const parsed = inventoryAddReceiptBodySchema.safeParse(req.body)
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Check the products, quantities and prices before saving.' })
+  }
+  try {
+    const result = await receiveReceipt(prisma, parsed.data)
+    res.status(result.alreadyImported ? 200 : 201).json(result)
+  } catch (error) {
+    if (error instanceof ReceiptError) return res.status(error.status).json({ error: error.message })
+    console.error('Error receiving stock receipt:', error)
+    res.status(500).json({ error: 'We couldn’t confirm the save. Retry this draft to avoid adding it twice.' })
+  }
+})
+
 // POST add inventory lot (receive stock)
 router.post('/lots', async (req, res) => {
   try {
@@ -135,32 +153,7 @@ router.post('/lots', async (req, res) => {
         include: { product: true },
       })
 
-      // Close any existing cost record and create new one if cost changed
-      const currentCost = await tx.productCost.findFirst({
-        where: {
-          productId: data.productId,
-          effectiveTo: null,
-        },
-        orderBy: { effectiveFrom: 'desc' },
-      })
-
-      if (!currentCost || Number(currentCost.unitCost) !== data.unitCost) {
-        // Close existing cost record
-        if (currentCost) {
-          await tx.productCost.update({
-            where: { id: currentCost.id },
-            data: { effectiveTo: new Date() },
-          })
-        }
-
-        // Create new cost record
-        await tx.productCost.create({
-          data: {
-            productId: data.productId,
-            unitCost: data.unitCost,
-          },
-        })
-      }
+      await recordReceivedCosts(tx, [{ productId: lot.productId, unitCost: Number(lot.unitCost) }])
 
       return lot
     })
@@ -170,6 +163,7 @@ router.post('/lots', async (req, res) => {
     if (error instanceof z.ZodError) {
       return res.status(400).json({ error: 'Validation failed', details: error.errors })
     }
+    if (error instanceof ReceiptError) return res.status(error.status).json({ error: error.message })
     console.error('Error adding inventory lot:', error)
     res.status(500).json({ error: 'Failed to add inventory' })
   }

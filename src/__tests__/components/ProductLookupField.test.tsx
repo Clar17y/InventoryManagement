@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProductLookupField from '../../features/products/components/ProductLookupField'
@@ -61,6 +61,29 @@ describe('ProductLookupField', () => {
     await user.click(screen.getByRole('searchbox', { name: 'Search products' }))
     await user.click(await screen.findByRole('button', { name: /orange juice/i }))
     expect(onChange).toHaveBeenCalledWith(productFixtures[1])
+  })
+
+  it('keeps a WebKit result mounted through a press, then supports reopening and keyboard selection', async () => {
+    mockProductsList.mockResolvedValue(response([productFixtures[1]!]))
+    const onChange = vi.fn()
+    const user = userEvent.setup()
+    render(<ProductLookupField value={null} onChange={onChange} />)
+    const search = screen.getByRole('searchbox')
+    await user.click(search)
+    const result = await screen.findByRole('button', { name: /orange juice/i })
+    // Safari blurs the input without focusing the button on a mouse or touch press.
+    const movesFocus = fireEvent.mouseDown(result.firstElementChild!)
+    if (movesFocus) fireEvent.blur(search, { relatedTarget: null })
+    fireEvent.click(result)
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(productFixtures[1])
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    await user.click(search)
+    const reopened = await screen.findByRole('button', { name: /orange juice/i })
+    await user.tab()
+    expect(reopened).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(onChange).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('shows the current request failure and retries it', async () => {

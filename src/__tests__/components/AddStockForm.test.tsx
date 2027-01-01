@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { render } from '../utils/test-utils';
 
@@ -102,8 +102,28 @@ describe('AddStockForm', () => {
       await waitFor(() => {
         expect(screen.getByText('Barcode Scanner')).toBeInTheDocument();
         expect(screen.getByPlaceholderText('Scan with handheld or type barcode...')).toBeInTheDocument();
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
+        expect(screen.getByLabelText(/handheld scanner/)).toHaveFocus();
       });
+    });
+
+    it('leaves the keyboard closed on touch devices but accepts a handheld scan after tapping', async () => {
+      const user = userEvent.setup();
+      mockGetByBarcode.mockResolvedValue(sampleProducts[0] as any);
+      vi.useFakeTimers();
+      const media = vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+        matches: query === '(pointer: coarse)',
+      } as MediaQueryList));
+      try {
+        render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+        expect(screen.getByLabelText(/handheld scanner/)).not.toHaveFocus();
+      } finally {
+        media.mockRestore();
+        vi.useRealTimers();
+      }
+      await user.type(screen.getByLabelText(/handheld scanner/), '1234567890123{Enter}');
+      expect(mockGetByBarcode).toHaveBeenCalledWith('1234567890123');
     });
 
     it('shows search input', async () => {
@@ -220,10 +240,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
 
       expect(screen.getByTestId('mock-scanner')).toBeInTheDocument();
     });
@@ -233,10 +253,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Close Scanner'));
 
       await waitFor(() => {
@@ -251,10 +271,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {
@@ -270,10 +290,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {
@@ -449,6 +469,30 @@ describe('AddStockForm', () => {
       });
     });
 
+    it('compares the total and unit price for a barcode entry before applying VAT and saving', async () => {
+      const user = userEvent.setup();
+      mockAddLot.mockResolvedValue({} as any);
+      mockGetByBarcode.mockResolvedValue(sampleProducts[0] as any);
+      render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
+      await user.type(await screen.findByLabelText(/barcode input for handheld/i), '1234567890123{Enter}');
+      await user.type(await screen.findByLabelText('Quantity (units)'), '5');
+      await user.type(screen.getByLabelText('Total Cost (£)'), '12.50');
+      expect(screen.getByRole('status')).toHaveTextContent('Per unit £2.50');
+      expect(screen.getByRole('status')).toHaveTextContent('Total £12.50');
+      await user.click(screen.getByRole('button', { name: 'Unit Cost' }));
+      const each = screen.getByLabelText('Cost per unit (£)');
+      await user.clear(each);
+      await user.type(each, '2.50');
+      await user.click(screen.getByLabelText(/Price excludes VAT/));
+      expect(screen.getByRole('status')).toHaveTextContent('Per unit £3.00');
+      expect(screen.getByRole('status')).toHaveTextContent('Total inc. VAT £15.00');
+      expect(mockAddLot).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Add Stock' }));
+      expect(mockAddLot).toHaveBeenCalledExactlyOnceWith({
+        productId: 'prod-1', quantity: 5, unitCost: 3, expiresAt: undefined,
+      });
+    });
+
     it('shows calculated unit cost', async () => {
       const user = userEvent.setup();
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
@@ -506,10 +550,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {
@@ -522,10 +566,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {
@@ -539,10 +583,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {
@@ -556,10 +600,10 @@ describe('AddStockForm', () => {
       render(<AddStockForm onSuccess={mockOnSuccess} onClose={mockOnClose} />);
 
       await waitFor(() => {
-        expect(screen.getByText('Use Camera')).toBeInTheDocument();
+        expect(screen.getByText('Scan barcode with camera')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByText('Use Camera'));
+      await user.click(screen.getByText('Scan barcode with camera'));
       await user.click(screen.getByText('Simulate Scan'));
 
       await waitFor(() => {

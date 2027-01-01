@@ -216,18 +216,66 @@ export const etsyOrderImportSaleSchema = z.object({
 
 export type EtsyOrderImportSale = z.infer<typeof etsyOrderImportSaleSchema>
 
+const stockProductSchema = z.object({
+  productId: z.string().min(1),
+  productName: z.string().min(1),
+  available: z.number().finite().nonnegative(),
+  unit: z.string().optional(),
+})
+
+export const etsyStockShortageSchema = z.object({
+  key: z.string().min(1),
+  categoryId: z.string().min(1),
+  categoryName: z.string(),
+  variantId: z.string().nullable(),
+  pickRule: z.string(),
+  productName: z.string().optional(),
+  need: z.number().finite().positive(),
+  have: z.number().finite().nonnegative(),
+  missing: z.number().finite().nonnegative(),
+  // Older servers supplied only the fields above.
+  variantName: z.string().optional(),
+  items: z.array(z.string()).optional(),
+  isProductRestricted: z.boolean().optional(),
+  eligibleProducts: z.array(stockProductSchema).optional(),
+  otherProducts: z.array(stockProductSchema).optional(),
+  unavailableProducts: z.array(z.object({
+    productName: z.string(),
+    reason: z.enum(['archived', 'different_category']),
+  })).optional(),
+  reservedForOrder: z.number().finite().nonnegative().optional(),
+  // Stock needed by other, already covered items. This is a snapshot for the picker.
+  reservedLots: z.array(z.object({
+    lotId: z.string().min(1),
+    quantity: z.number().finite().positive(),
+  })).optional(),
+})
+
+export type EtsyStockShortage = z.infer<typeof etsyStockShortageSchema>
+
+// Single-order HTTP errors and individual failures in a batch use the same details.
+export const etsyOrderFailureSchema = z.object({
+  error: z.string().optional(),
+  code: z.string().optional(),
+  message: z.string().optional(),
+  shortages: z.array(etsyStockShortageSchema).optional(),
+  missingMappings: z.array(z.string()).optional(),
+})
+
+export type EtsyOrderFailure = z.infer<typeof etsyOrderFailureSchema>
+
 const etsyOrdersBulkImportSuccessSchema = z.object({
   receiptId: z.number().int(),
   success: z.literal(true),
   saleId: cuidSchema.optional(),
   feeReconciliation: etsyOrderFeeReconciliationSchema,
+  warnings: z.array(z.string()).optional(),
   error: z.string().optional(),
 })
 
-const etsyOrdersBulkImportFailureSchema = z.object({
+const etsyOrdersBulkImportFailureSchema = etsyOrderFailureSchema.extend({
   receiptId: z.number().int(),
   success: z.literal(false),
-  error: z.string().optional(),
 })
 
 const etsyOrdersBulkImportRowSchema = z.discriminatedUnion('success', [

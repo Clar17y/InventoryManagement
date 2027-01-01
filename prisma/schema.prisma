@@ -106,6 +106,13 @@ model ProductCost {
   @@index([productId, effectiveFrom])
 }
 
+// A retry of the same reviewed draft must not create more lots. No photo or OCR text is stored.
+model StockReceiptImport {
+  requestId String   @id @db.Uuid
+  itemsHash String
+  createdAt DateTime @default(now())
+}
+
 model InventoryLot {
   id         String    @id @default(cuid())
   productId  String

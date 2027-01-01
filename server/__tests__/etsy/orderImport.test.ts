@@ -10,7 +10,7 @@ vi.mock('../../lib/prisma', () => ({
         packagingOverhead: { findMany: vi.fn() },
         componentCategory: { findUnique: vi.fn() },
         hamperVariantMapping: { findUnique: vi.fn(), findMany: vi.fn() },
-        inventoryLot: { update: vi.fn(), findMany: vi.fn() },
+        inventoryLot: { updateMany: vi.fn(), findMany: vi.fn() },
         $transaction: vi.fn(),
     },
 }));
@@ -55,7 +55,7 @@ const mockPrisma = prisma as unknown as {
     packagingOverhead: { findMany: ReturnType<typeof vi.fn> };
     componentCategory: { findUnique: ReturnType<typeof vi.fn> };
     hamperVariantMapping: { findUnique: ReturnType<typeof vi.fn>; findMany: ReturnType<typeof vi.fn> };
-    inventoryLot: { update: ReturnType<typeof vi.fn>; findMany: ReturnType<typeof vi.fn> };
+    inventoryLot: { updateMany: ReturnType<typeof vi.fn>; findMany: ReturnType<typeof vi.fn> };
     $transaction: ReturnType<typeof vi.fn>;
 };
 
@@ -123,7 +123,7 @@ function configureMinimalOrderImport(receiptId: number) {
                 packagingOverhead: 0,
             }),
         },
-        inventoryLot: { update: vi.fn().mockResolvedValue({}) },
+        inventoryLot: { updateMany: vi.fn().mockResolvedValue({}) },
         $executeRaw: vi.fn().mockResolvedValue(0),
     }));
 }
@@ -253,7 +253,7 @@ describe('Order Import - Stock Decrement', () => {
     });
 
     it('decrements inventoryLot.remaining when importing an order', async () => {
-        // Track calls to inventoryLot.update inside transaction
+        // Track calls to inventoryLot.updateMany inside transaction
         const inventoryLotUpdateCalls: Array<{ where: { id: string }; data: { remaining: { decrement: number } } }> = [];
         let createdSaleData: Record<string, unknown> | undefined;
 
@@ -276,9 +276,9 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    update: vi.fn().mockImplementation((args) => {
+                    updateMany: vi.fn().mockImplementation((args) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
                 componentCategory: {
@@ -379,7 +379,7 @@ describe('Order Import - Stock Decrement', () => {
         expect(createdSaleData?.etsyFeeReconciliationStatus).toBe('PENDING');
         expect(inventoryLotUpdateCalls).toHaveLength(1);
         expect(inventoryLotUpdateCalls[0]).toEqual({
-            where: { id: 'lot-1' },
+            where: { id: 'lot-1', productId: 'prod-1', remaining: { gte: 1 }, product: { categoryId: 'cat-1', isActive: true } },
             data: { remaining: { decrement: 1 } },
         });
     });
@@ -505,9 +505,9 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    update: vi.fn().mockImplementation((args) => {
+                    updateMany: vi.fn().mockImplementation((args) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
                 componentCategory: {
@@ -607,11 +607,11 @@ describe('Order Import - Stock Decrement', () => {
         expect(inventoryLotUpdateCalls).toHaveLength(2);
         // FIFO: first lot-1 (2 units), then lot-2 (1 unit)
         expect(inventoryLotUpdateCalls[0]).toEqual({
-            where: { id: 'lot-1' },
+            where: { id: 'lot-1', productId: 'prod-1', remaining: { gte: 2 }, product: { categoryId: 'cat-1', isActive: true } },
             data: { remaining: { decrement: 2 } },
         });
         expect(inventoryLotUpdateCalls[1]).toEqual({
-            where: { id: 'lot-2' },
+            where: { id: 'lot-2', productId: 'prod-1', remaining: { gte: 1 }, product: { categoryId: 'cat-1', isActive: true } },
             data: { remaining: { decrement: 1 } },
         });
     });
@@ -641,7 +641,7 @@ describe('Order Import - Stock Decrement', () => {
                         }),
                     },
                     inventoryLot: {
-                        update: vi.fn().mockResolvedValue({}),
+                        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
                     },
                     componentCategory: {
                         findUnique: vi.fn().mockResolvedValue({
@@ -832,6 +832,7 @@ describe('Order Import - Stock Decrement', () => {
                 priority: 1,
                 category: { id: 'cat-rattle', name: 'Rattle' },
                 product: {
+                    isActive: true, categoryId: 'cat-rattle',
                     id: 'prod-blue',
                     name: 'Blue Rattle',
                     lots: [{ id: 'lot-blue', remaining: 10, unitCost: 2.0, receivedAt: new Date(), expiresAt: null }],
@@ -844,6 +845,7 @@ describe('Order Import - Stock Decrement', () => {
                 priority: 2,
                 category: { id: 'cat-rattle', name: 'Rattle' },
                 product: {
+                    isActive: true, categoryId: 'cat-rattle',
                     id: 'prod-grey',
                     name: 'Grey Rattle',
                     lots: [{ id: 'lot-grey', remaining: 10, unitCost: 1.5, receivedAt: new Date(), expiresAt: null }],
@@ -868,9 +870,9 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    update: vi.fn().mockImplementation((args) => {
+                    updateMany: vi.fn().mockImplementation((args) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
                 componentCategory: {
@@ -968,7 +970,7 @@ describe('Order Import - Stock Decrement', () => {
         expect(inventoryLotUpdateCalls).toHaveLength(1);
         // Should decrement from priority 1 (Blue Rattle), not priority 2 (Grey Rattle)
         expect(inventoryLotUpdateCalls[0]).toEqual({
-            where: { id: 'lot-blue' },
+            where: { id: 'lot-blue', productId: 'prod-blue', remaining: { gte: 1 }, product: { categoryId: 'cat-rattle', isActive: true } },
             data: { remaining: { decrement: 1 } },
         });
     });
@@ -1105,6 +1107,7 @@ describe('Order Import - Stock Decrement', () => {
                 priority: 1,
                 category: { id: 'cat-rattle', name: 'Rattle' },
                 product: {
+                    isActive: true, categoryId: 'cat-rattle',
                     id: 'prod-blue',
                     name: 'Blue Rattle',
                     lots: [{ id: 'lot-blue', remaining: 1, unitCost: 2.0, receivedAt: new Date(), expiresAt: null }],
@@ -1117,6 +1120,7 @@ describe('Order Import - Stock Decrement', () => {
                 priority: 2,
                 category: { id: 'cat-rattle', name: 'Rattle' },
                 product: {
+                    isActive: true, categoryId: 'cat-rattle',
                     id: 'prod-grey',
                     name: 'Grey Rattle',
                     lots: [{ id: 'lot-grey', remaining: 10, unitCost: 1.5, receivedAt: new Date(), expiresAt: null }],
@@ -1141,9 +1145,9 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    update: vi.fn().mockImplementation((args) => {
+                    updateMany: vi.fn().mockImplementation((args) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
                 componentCategory: {
@@ -1241,12 +1245,12 @@ describe('Order Import - Stock Decrement', () => {
         expect(inventoryLotUpdateCalls).toHaveLength(2);
         // First: all from priority 1 (Blue Rattle - only 1 available)
         expect(inventoryLotUpdateCalls[0]).toEqual({
-            where: { id: 'lot-blue' },
+            where: { id: 'lot-blue', productId: 'prod-blue', remaining: { gte: 1 }, product: { categoryId: 'cat-rattle', isActive: true } },
             data: { remaining: { decrement: 1 } },
         });
         // Second: remainder from priority 2 (Grey Rattle - need 2 more)
         expect(inventoryLotUpdateCalls[1]).toEqual({
-            where: { id: 'lot-grey' },
+            where: { id: 'lot-grey', productId: 'prod-grey', remaining: { gte: 2 }, product: { categoryId: 'cat-rattle', isActive: true } },
             data: { remaining: { decrement: 2 } },
         });
     });
@@ -1400,18 +1404,10 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    findUnique: vi.fn().mockImplementation(({ where }: any) => {
-                        if (where?.id === 'lot-a1') {
-                            return Promise.resolve({ id: 'lot-a1', remaining: 10, unitCost: 1.25 });
-                        }
-                        if (where?.id === 'lot-b1') {
-                            return Promise.resolve({ id: 'lot-b1', remaining: 10, unitCost: 0.5 });
-                        }
-                        return Promise.resolve(null);
-                    }),
-                    update: vi.fn().mockImplementation((args: any) => {
+                    findMany: mockPrisma.inventoryLot.findMany,
+                    updateMany: vi.fn().mockImplementation((args: any) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
             };
@@ -1484,12 +1480,14 @@ describe('Order Import - Stock Decrement', () => {
             {
                 id: 'lot-a1',
                 remaining: 10,
-                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a' },
+                unitCost: 1.25,
+                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a', isActive: true },
             },
             {
                 id: 'lot-b1',
                 remaining: 10,
-                product: { id: 'prod-b', name: 'Product B', categoryId: 'cat-b' },
+                unitCost: 0.5,
+                product: { id: 'prod-b', name: 'Product B', categoryId: 'cat-b', isActive: true },
             },
         ] as any);
 
@@ -1501,8 +1499,8 @@ describe('Order Import - Stock Decrement', () => {
         expect(result.success).toBe(true);
         expect(inventoryLotUpdateCalls).toHaveLength(2);
         expect(inventoryLotUpdateCalls).toEqual([
-            { where: { id: 'lot-a1' }, data: { remaining: { decrement: 2 } } },
-            { where: { id: 'lot-b1' }, data: { remaining: { decrement: 1 } } },
+            { where: { id: 'lot-a1', productId: 'prod-a', remaining: { gte: 2 }, product: { categoryId: 'cat-a', isActive: true } }, data: { remaining: { decrement: 2 } } },
+            { where: { id: 'lot-b1', productId: 'prod-b', remaining: { gte: 1 }, product: { categoryId: 'cat-b', isActive: true } }, data: { remaining: { decrement: 1 } } },
         ]);
     });
 
@@ -1566,7 +1564,8 @@ describe('Order Import - Stock Decrement', () => {
             {
                 id: 'lot-a1',
                 remaining: 10,
-                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a' },
+                unitCost: 1.25,
+                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a', isActive: true },
             },
         ] as any);
 
@@ -1576,6 +1575,7 @@ describe('Order Import - Stock Decrement', () => {
             })
         ).rejects.toMatchObject({
             status: 400,
+            body: { code: 'invalid_substitution', error: 'Invalid substitution' },
         });
     });
 
@@ -1597,18 +1597,10 @@ describe('Order Import - Stock Decrement', () => {
                     }),
                 },
                 inventoryLot: {
-                    findUnique: vi.fn().mockImplementation(({ where }: any) => {
-                        if (where?.id === 'lot-a1') {
-                            return Promise.resolve({ id: 'lot-a1', remaining: 10, unitCost: 1.25 });
-                        }
-                        if (where?.id === 'lot-a2') {
-                            return Promise.resolve({ id: 'lot-a2', remaining: 10, unitCost: 1.5 });
-                        }
-                        return Promise.resolve(null);
-                    }),
-                    update: vi.fn().mockImplementation((args: any) => {
+                    findMany: mockPrisma.inventoryLot.findMany,
+                    updateMany: vi.fn().mockImplementation((args: any) => {
                         inventoryLotUpdateCalls.push(args);
-                        return Promise.resolve({});
+                        return Promise.resolve({ count: 1 });
                     }),
                 },
             };
@@ -1674,12 +1666,14 @@ describe('Order Import - Stock Decrement', () => {
             {
                 id: 'lot-a1',
                 remaining: 10,
-                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a' },
+                unitCost: 1.25,
+                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a', isActive: true },
             },
             {
                 id: 'lot-a2',
                 remaining: 10,
-                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a' },
+                unitCost: 1.5,
+                product: { id: 'prod-a', name: 'Product A', categoryId: 'cat-a', isActive: true },
             },
         ] as any);
 
@@ -1693,8 +1687,8 @@ describe('Order Import - Stock Decrement', () => {
         expect(result.success).toBe(true);
         expect(inventoryLotUpdateCalls).toHaveLength(2);
         expect(inventoryLotUpdateCalls).toEqual([
-            { where: { id: 'lot-a1' }, data: { remaining: { decrement: 1 } } },
-            { where: { id: 'lot-a2' }, data: { remaining: { decrement: 1 } } },
+            { where: { id: 'lot-a1', productId: 'prod-a', remaining: { gte: 1 }, product: { categoryId: 'cat-a', isActive: true } }, data: { remaining: { decrement: 1 } } },
+            { where: { id: 'lot-a2', productId: 'prod-a', remaining: { gte: 1 }, product: { categoryId: 'cat-a', isActive: true } }, data: { remaining: { decrement: 1 } } },
         ]);
     });
 
@@ -1758,7 +1752,7 @@ describe('Order Import - Stock Decrement', () => {
             {
                 id: 'lot-wrong',
                 remaining: 10,
-                product: { id: 'prod-b', name: 'Product B', categoryId: 'cat-b' }, // Wrong category
+                product: { id: 'prod-b', name: 'Product B', categoryId: 'cat-b', isActive: true }, // Wrong category
             },
         ] as any);
 
@@ -1768,6 +1762,7 @@ describe('Order Import - Stock Decrement', () => {
             })
         ).rejects.toMatchObject({
             status: 400,
+            body: { code: 'invalid_substitution', error: 'Invalid substitution' },
         });
     });
 });

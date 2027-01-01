@@ -1,5 +1,6 @@
 import { request, requestWithSchema } from './request'
 import {
+  inventoryAddReceiptResponseSchema,
   inventoryByCategoryResponseSchema,
   inventoryExpiringResponseSchema,
   inventoryLotsByCategoryResponseSchema,
@@ -8,6 +9,7 @@ import {
   inventoryLowStockResponseSchema,
   inventoryProductsResponseSchema,
   type InventoryAddLotBody,
+  type InventoryAddReceiptBody,
   type InventoryByCategoryResponse,
   type InventoryExpiringResponse,
   type InventoryLotResponse,
@@ -45,6 +47,11 @@ export const inventory = {
     requestWithSchema(`/inventory/lots-by-category/${categoryId}`, inventoryLotsByCategoryResponseSchema),
   addLot: (data: InventoryAddLotBody) =>
     requestWithSchema('/inventory/lots', inventoryLotResponseSchema, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  addReceipt: (data: InventoryAddReceiptBody) =>
+    requestWithSchema('/inventory/receipts', inventoryAddReceiptResponseSchema, {
       method: 'POST',
       body: JSON.stringify(data),
     }),

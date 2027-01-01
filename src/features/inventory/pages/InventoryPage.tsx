@@ -15,6 +15,8 @@ import StockLevelBar from '../../../components/inventory/StockLevelBar'
 import PaginationControls from '../../../components/ui/PaginationControls'
 import UpdatingResults from '../../../components/ui/UpdatingResults'
 import InventoryProductRow from '../components/InventoryProductRow'
+import type { SavedReceipt } from '../receipts/receiptDraft'
+import { formatCurrency } from '../../../lib/formatting'
 
 const INVENTORY_SORT_OPTIONS: { value: InventorySort; label: string }[] = [
   { value: 'stock-desc', label: 'Amount (high→low)' },
@@ -39,6 +41,7 @@ function getInventorySort(searchParams: URLSearchParams): InventorySort {
 export default function Inventory() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [showAddStock, setShowAddStock] = useState(false)
+  const [savedReceipt, setSavedReceipt] = useState<SavedReceipt>()
   const [expandedProduct, setExpandedProduct] = useState<string | null>(null)
   const [productLots, setProductLots] = useState<Record<string, InventoryLot[]>>({})
   const [lowStockCount, setLowStockCount] = useState(0)
@@ -137,7 +140,8 @@ export default function Inventory() {
     }
   }, [listState.data, page, setPage])
 
-  const handleStockAdded = async () => {
+  const handleStockAdded = async (receipt?: SavedReceipt) => {
+    setSavedReceipt(receipt)
     setShowAddStock(false)
     // Clear the lots cache so it reloads with fresh data
     setProductLots({})
@@ -254,7 +258,10 @@ export default function Inventory() {
       <div className="flex justify-between items-center">
         <h2 className="text-xl font-semibold">Inventory</h2>
         <button
-          onClick={() => setShowAddStock(true)}
+          onClick={() => {
+            setSavedReceipt(undefined)
+            setShowAddStock(true)
+          }}
           className="btn-primary flex items-center gap-1 text-sm py-1.5 px-3"
         >
           <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -263,6 +270,19 @@ export default function Inventory() {
           Add Stock
         </button>
       </div>
+
+      {savedReceipt && (
+        <div className="alert-success flex items-center justify-between gap-3">
+          <p role="status">
+            {savedReceipt.alreadyImported
+              ? 'This receipt was already saved. No extra stock was added.'
+              : `Stock updated. Saved ${savedReceipt.added} receipt ${savedReceipt.added === 1 ? 'line' : 'lines'} for ${formatCurrency(savedReceipt.totalPence / 100)}.`}
+          </p>
+          <button type="button" onClick={() => setSavedReceipt(undefined)} aria-label="Dismiss receipt confirmation" className="p-2">
+            <XMarkIcon className="h-5 w-5" />
+          </button>
+        </div>
+      )}
 
       {/* Search and Sort Controls */}
       <div className="flex flex-col sm:flex-row gap-2">

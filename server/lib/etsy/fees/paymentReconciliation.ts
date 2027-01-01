@@ -2,17 +2,13 @@ import type { IEtsyClient } from '../types'
 import { fingerprintReconciliationInput } from './fingerprint'
 import {
   createEmptyFeeReconciliationSummary,
-  reconcileImportedPaymentEvidence,
   type FeeOrderChange,
   type FeeReconciliationRepository,
   type FeeReconciliationSummary,
-  type FeeReconciliationTransaction,
-  type PaymentReconciliationResult,
-  StatementReconciliationConflictError,
+  type FeeReconciliationPreview,
 } from './reconciliationService'
 import { groupSalesByReceipt } from './grouping'
 import {
-  isPaymentFeeValidationEnabled,
   normalizeReceiptPayments,
   type NormalizedReceiptPayments,
 } from './paymentNormalizer'
@@ -39,7 +35,7 @@ export interface PaymentReconciliationFailure {
   message: string
 }
 
-export interface PaymentReconciliationPreview extends Omit<PaymentReconciliationResult, 'applied'> {
+export interface PaymentReconciliationPreview extends FeeReconciliationPreview {
   canApplyCanonicalFees: boolean
   failures: PaymentReconciliationFailure[]
 }
@@ -115,41 +111,15 @@ function selectReceiptIds(
     .map(([receiptId]) => receiptId)
 }
 
-function readOnlyRepository(
-  snapshots: readonly SaleFeeSnapshot[],
-): FeeReconciliationRepository {
-  return {
-    async listEtsySaleSnapshots() {
-      return snapshots.map((snapshot) => ({ ...snapshot }))
-    },
-    async findStatementImportByChecksum() {
-      return null
-    },
-    async transaction<T>(work: (tx: FeeReconciliationTransaction) => Promise<T>): Promise<T> {
-      const tx: FeeReconciliationTransaction = {
-        async createStatementImport() {
-          return { id: 'payment-preview' }
-        },
-        async updateSale() {
-          // Preview calculations must never persist canonical money.
-        },
-        async finishStatementImport() {
-          // Payment previews do not create statement imports.
-        },
-      }
-      return work(tx)
-    },
-  }
-}
-
 function penceTotal(snapshots: readonly SaleFeeSnapshot[], field: 'etsyFeesPence' | 'netRevenuePence'): number {
   return snapshots.reduce((total, snapshot) => total + snapshot[field], 0)
 }
 
-function statusWithoutPayment(snapshots: readonly SaleFeeSnapshot[], manual: boolean): 'PENDING' | 'PAYMENT_SYNCED' | 'MANUALLY_VERIFIED' | 'MANUAL_REVIEW' | 'STATEMENT_VERIFIED' | null {
+function statusWithoutPayment(snapshots: readonly SaleFeeSnapshot[], manual: boolean): SaleFeeSnapshot['status'] | null {
   if (snapshots.some((snapshot) => snapshot.status === 'STATEMENT_VERIFIED')) return 'STATEMENT_VERIFIED'
   if (snapshots.some((snapshot) => snapshot.status === 'MANUALLY_VERIFIED'
     || snapshot.etsyFeeReconciliationSource === 'MANUAL')) return 'MANUALLY_VERIFIED'
+  if (snapshots.some(snapshot => snapshot.status === 'LEDGER_VERIFIED')) return 'LEDGER_VERIFIED'
   if (manual) return 'MANUAL_REVIEW'
   if (snapshots.some((snapshot) => snapshot.status === 'MANUAL_REVIEW')) return 'MANUAL_REVIEW'
   if (snapshots.some((snapshot) => snapshot.status === 'PAYMENT_SYNCED')) return 'PAYMENT_SYNCED'
@@ -223,34 +193,23 @@ function noOpSummary(change: FeeOrderChange, manual: boolean): FeeReconciliation
   }
 }
 
-function isEligibleForCanonicalFeeWrite(result: NormalizedReceiptPayments): boolean {
-  return result.status === 'PAYMENT_SYNCED' && result.canApplyCanonicalFees
-}
-
 function hasPaymentAggregate(result: NormalizedReceiptPayments): boolean {
   return result.evidence.paymentGrossPence !== null
     && result.evidence.paymentFeesPence !== null
     && result.evidence.paymentNetPence !== null
 }
 
-interface BatchBuild {
-  preview: PaymentReconciliationPreview
-  evidenceToApply: NormalizedOrderEvidence[]
-  writeFingerprint: string
-}
-
-async function buildBatch(
+/** A compatibility preview. Etsy Payments reports processing, not total seller fees. */
+export async function previewPaymentReconciliation(
   input: PaymentReconciliationInput,
   deps: PaymentReconciliationDependencies,
-): Promise<BatchBuild> {
+): Promise<PaymentReconciliationPreview> {
   const snapshots = await deps.db.listEtsySaleSnapshots()
   const receiptIds = selectReceiptIds(snapshots, input)
   const summary = createEmptyFeeReconciliationSummary()
   const changes: FeeOrderChange[] = []
   const failures: PaymentReconciliationFailure[] = []
   const evidence: NormalizedOrderEvidence[] = []
-  const evidenceToApply: NormalizedOrderEvidence[] = []
-  const previewDb = readOnlyRepository(snapshots)
 
   for (const receiptId of receiptIds) {
     let normalized: NormalizedReceiptPayments
@@ -263,14 +222,6 @@ async function buildBatch(
       normalized = { ...normalized, reason: message }
     }
     evidence.push(normalized.evidence)
-
-    if (isEligibleForCanonicalFeeWrite(normalized)) {
-      const result = await reconcileImportedPaymentEvidence(normalized.evidence, previewDb)
-      addSummary(summary, result.summary)
-      changes.push(...result.changes)
-      if (result.summary.changed > 0) evidenceToApply.push(normalized.evidence)
-      continue
-    }
 
     const grouped = groupSalesByReceipt(receiptId, snapshots)
     const change = noOpChange(receiptId, grouped, normalized, normalized.reason)
@@ -285,57 +236,24 @@ async function buildBatch(
     }
   }
 
-  const canApplyCanonicalFees = isPaymentFeeValidationEnabled() && evidenceToApply.length > 0
   return {
-    preview: {
-      fingerprint: fingerprintReconciliationInput(evidence, snapshots),
-      statementChecksum: null,
-      receiptIds,
-      summary,
-      changes,
-      canApplyCanonicalFees,
-      failures,
-    },
-    evidenceToApply,
-    writeFingerprint: fingerprintReconciliationInput(evidenceToApply, snapshots),
+    fingerprint: fingerprintReconciliationInput(evidence, snapshots),
+    statementChecksum: null,
+    receiptIds,
+    summary,
+    changes,
+    canApplyCanonicalFees: false,
+    failures,
   }
 }
 
-export async function previewPaymentReconciliation(
-  input: PaymentReconciliationInput,
-  deps: PaymentReconciliationDependencies,
-): Promise<PaymentReconciliationPreview> {
-  return (await buildBatch(input, deps)).preview
-}
-
+// Older clients can still submit an existing preview. Re-read and compare
+// its fingerprint, but never use a processing charge as an order's total.
 export async function applyPaymentReconciliation(
   input: PaymentReconciliationApplyInput,
   deps: PaymentReconciliationDependencies,
 ): Promise<PaymentReconciliationApplyResult> {
-  const built = await buildBatch({ receiptIds: input.receiptIds }, deps)
-  if (built.preview.fingerprint !== input.fingerprint) {
-    throw new PaymentReconciliationConflictError()
-  }
-
-  if (!built.preview.canApplyCanonicalFees) {
-    return { ...built.preview, applied: false }
-  }
-
-  let appliedResult: PaymentReconciliationResult
-  try {
-    appliedResult = await reconcileImportedPaymentEvidence(
-      built.evidenceToApply,
-      deps.db,
-      built.writeFingerprint,
-    )
-  } catch (error) {
-    if (error instanceof StatementReconciliationConflictError) {
-      throw new PaymentReconciliationConflictError(error.message)
-    }
-    throw error
-  }
-  return {
-    ...built.preview,
-    applied: appliedResult.applied,
-  }
+  const preview = await previewPaymentReconciliation({ receiptIds: input.receiptIds }, deps)
+  if (preview.fingerprint !== input.fingerprint) throw new PaymentReconciliationConflictError()
+  return { ...preview, applied: false }
 }

@@ -3,6 +3,7 @@ import { ZodError } from 'zod'
 import { z } from 'zod'
 import { prisma } from '../../lib/prisma'
 import { getEtsyClient } from '../../lib/etsy/factory'
+import { retryLedgerSale } from '../../lib/etsy/fees/ledgerQueue'
 import type { IEtsyClient } from '../../lib/etsy/types'
 import {
   applyPaymentReconciliation,
@@ -23,6 +24,7 @@ import {
 } from '../../lib/etsy/fees/reconciliationService'
 import { parseEtsyStatement } from '../../lib/etsy/fees/statementParser'
 import {
+  etsyLedgerRetryBodySchema,
   etsyPaymentFeeApplyBodySchema,
   etsyPaymentFeePreviewBodySchema,
   etsyStatementFeeApplyBodySchema,
@@ -33,6 +35,7 @@ import type { EtsyFeeReconciliationStatusCounts } from '#contracts/domain/etsyFe
 export interface EtsyFeeRouterDependencies {
   db?: FeeReconciliationRepository
   paymentClient?: Pick<IEtsyClient, 'getPaymentsForReceipt'>
+  retryLedgerSale?: typeof retryLedgerSale
   summary?: () => Promise<EtsyFeeReconciliationStatusCounts>
   countEtsyFeeReconciliationStatuses?: () => Promise<FeeReconciliationStatusCount[]>
 }
@@ -41,6 +44,7 @@ const RECONCILIATION_STATUSES = [
   'NOT_APPLICABLE',
   'PENDING',
   'PAYMENT_SYNCED',
+  'LEDGER_VERIFIED',
   'STATEMENT_VERIFIED',
   'MANUALLY_VERIFIED',
   'MANUAL_REVIEW',
@@ -151,6 +155,7 @@ function createDefaultSummaryProvider(
       NOT_APPLICABLE: 0,
       PENDING: 0,
       PAYMENT_SYNCED: 0,
+      LEDGER_VERIFIED: 0,
       STATEMENT_VERIFIED: 0,
       MANUALLY_VERIFIED: 0,
       MANUAL_REVIEW: 0,
@@ -158,6 +163,7 @@ function createDefaultSummaryProvider(
     const rows = await (aggregate ?? (async () => {
       const grouped = await prisma.sale.groupBy({
         by: ['etsyFeeReconciliationStatus'],
+        where: { saleChannel: 'etsy' },
         _count: { _all: true },
       })
       return grouped.map((row) => ({
@@ -167,7 +173,7 @@ function createDefaultSummaryProvider(
     }))()
     for (const row of rows) {
       if (RECONCILIATION_STATUSES.includes(row.status)) {
-        counts[row.status] += row.count
+        counts[row.status] = (counts[row.status] ?? 0) + row.count
       }
     }
     return counts
@@ -202,6 +208,18 @@ export function createEtsyFeeRouter(overrides: EtsyFeeRouterDependencies = {}) {
     } catch (error) {
       console.error('Failed to fetch Etsy fee reconciliation summary', error)
       res.status(500).json({ error: 'Failed to fetch Etsy fee reconciliation summary' })
+    }
+  })
+
+  router.post('/reconcile/ledger', async (req, res) => {
+    const input = etsyLedgerRetryBodySchema.safeParse(req.body)
+    if (!input.success) return validationError(res, input.error)
+    try {
+      const queued = await (overrides.retryLedgerSale ?? retryLedgerSale)(input.data.saleId)
+      if (!queued) return res.status(409).json({ error: 'This sale is no longer waiting for a ledger check. Refresh Sales.' })
+      res.status(202).json({ queued: true })
+    } catch {
+      res.status(503).json({ error: 'Could not schedule an Etsy fee check. Try again later.' })
     }
   })
 

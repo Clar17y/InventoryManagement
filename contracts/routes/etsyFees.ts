@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { cuidSchema } from '../http/primitives'
 import {
   etsyFeeReconciliationApplyResultSchema,
   etsyFeeReconciliationPreviewSchema,
@@ -7,6 +8,9 @@ import {
   etsyPaymentFeeApplyResultSchema,
   etsyPaymentFeePreviewSchema,
 } from '../domain/etsyFees'
+
+export const etsyLedgerRetryBodySchema = z.object({ saleId: cuidSchema }).strict()
+export const etsyLedgerRetryResponseSchema = z.object({ queued: z.literal(true) })
 
 const receiptIdSchema = z.string().regex(/^\d+$/)
 const fingerprintSchema = z.string().regex(/^[a-f0-9]{64}$/)

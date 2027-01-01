@@ -8,7 +8,6 @@ import { allocateOrderPence } from './calculations'
 import { fingerprintReconciliationInput } from './fingerprint'
 import { groupSalesByReceipt } from './grouping'
 import { parseEtsyStatement, type ParsedEtsyStatement } from './statementParser'
-import { isPaymentFeeValidationEnabled } from './paymentNormalizer'
 import type {
   NormalizedOrderEvidence,
   SaleFeeProposal,
@@ -189,7 +188,11 @@ function statementItemizationMatches(
 ): boolean {
   const allocationBySaleId = new Map(allocations.map((allocation) => [allocation.saleId, allocation]))
   return snapshots.every((snapshot) => {
-    if (snapshot.status !== 'STATEMENT_VERIFIED') return true
+    // Preserve the last verified itemisation through a failed or pending
+    // recheck. A CSV without the ad row must not silently erase the fee.
+    const previousLedger = snapshot.status === 'LEDGER_VERIFIED'
+      || (snapshot.etsyFeeReconciliationSource === 'ETSY_LEDGER' && snapshot.offsiteAdsAttributed != null)
+    if (snapshot.status !== 'STATEMENT_VERIFIED' && !previousLedger) return true
     const allocation = allocationBySaleId.get(snapshot.id)
     if (!allocation) return false
     if (snapshot.offsiteAdsAttributed !== undefined
@@ -819,231 +822,6 @@ export async function applyStatementReconciliation(
   }
 }
 
-export interface PaymentReconciliationResult extends FeeReconciliationPreview {
-  applied: boolean
-}
-
-function paymentChange(
-  receiptId: string,
-  snapshots: readonly SaleFeeSnapshot[],
-  plans: readonly SalePlan[],
-): FeeOrderChange {
-  const oldFeesPence = addPence(snapshots.map((snapshot) => snapshot.etsyFeesPence), 'old fees')
-  const newFeesPence = addPence(plans.map((plan) => plan.proposal.etsyFeesPence), 'new fees')
-  const oldNetRevenuePence = addPence(snapshots.map((snapshot) => snapshot.netRevenuePence), 'old net revenue')
-  const newNetRevenuePence = addPence(plans.map((plan) => plan.proposal.netRevenuePence), 'new net revenue')
-  const marginDeltaPence = addPence(
-    plans.map((plan, index) => plan.proposal.marginPence - snapshots[index]!.marginPence),
-    'margin delta',
-  )
-  const changed = plans.some((plan) => plan.changed)
-  const status = plans.find((plan) => plan.proposal.status === 'STATEMENT_VERIFIED')?.proposal.status
-    ?? plans.find((plan) => plan.proposal.status === 'MANUALLY_VERIFIED')?.proposal.status
-    ?? plans[0]?.proposal.status
-    ?? null
-  return {
-    receiptId,
-    saleIds: snapshots.map((snapshot) => snapshot.id),
-    oldStatus: snapshots[0]?.status ?? null,
-    newStatus: status,
-    attributed: null,
-    oldFeesPence,
-    newFeesPence,
-    feeDeltaPence: newFeesPence - oldFeesPence,
-    oldNetRevenuePence,
-    newNetRevenuePence,
-    marginDeltaPence,
-    offsiteAdsFeePence: null,
-    vatOnOffsiteAdsFeePence: null,
-    source: 'ETSY_PAYMENT_API',
-    outcome: changed ? 'changed' : 'unchanged',
-    allocations: [],
-  }
-}
-
-interface AllocatedPaymentEvidence {
-  grossPence: number
-  feesPence: number
-  netPence: number
-}
-
-function allocatePaymentEvidence(
-  evidence: NormalizedOrderEvidence,
-  snapshots: readonly SaleFeeSnapshot[],
-): Map<string, AllocatedPaymentEvidence> {
-  if (evidence.paymentGrossPence === null
-    || evidence.paymentFeesPence === null
-    || evidence.paymentNetPence === null) {
-    return new Map()
-  }
-  const weightedSales = snapshots.map((snapshot) => ({
-    id: snapshot.id,
-    grossRevenuePence: snapshot.grossRevenuePence,
-  }))
-  const gross = allocateOrderPence(evidence.paymentGrossPence, weightedSales)
-  const fees = allocateOrderPence(evidence.paymentFeesPence, weightedSales)
-  const net = allocateOrderPence(evidence.paymentNetPence, weightedSales)
-  return new Map(snapshots.map((snapshot) => [snapshot.id, {
-    grossPence: gross.get(snapshot.id) ?? 0,
-    feesPence: fees.get(snapshot.id) ?? 0,
-    netPence: net.get(snapshot.id) ?? 0,
-  }]))
-}
-
-export async function reconcileImportedPaymentEvidence(
-  evidenceInput: NormalizedOrderEvidence | readonly NormalizedOrderEvidence[],
-  db: FeeReconciliationRepository,
-  expectedFingerprint?: string,
-): Promise<PaymentReconciliationResult> {
-  const evidence = Array.isArray(evidenceInput) ? evidenceInput : [evidenceInput]
-  const snapshots = await db.listEtsySaleSnapshots()
-  const changes: FeeOrderChange[] = []
-  const salePlans: SalePlan[] = []
-  const summary = createEmptyFeeReconciliationSummary()
-
-  for (const evidenceItem of evidence) {
-    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
-    if (grouped.length === 0) {
-      summary.unmatched += 1
-      changes.push(createUnmatchedChange(evidenceItem.receiptId, evidenceItem))
-      continue
-    }
-    summary.matched += 1
-    const plans: SalePlan[] = []
-    const allocatedPayment = allocatePaymentEvidence(evidenceItem, grouped)
-    for (const snapshot of grouped) {
-      if (snapshot.status === 'STATEMENT_VERIFIED') {
-        const proposal = unchangedProposal(snapshot, snapshot.status, 'ETSY_PAYMENT_API')
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      if (isManualVerification(snapshot)) {
-        const proposal = unchangedProposal(
-          snapshot,
-          snapshot.status,
-          snapshot.etsyFeeReconciliationSource ?? null,
-        )
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      if (evidenceItem.paymentFeesPence === null
-        || evidenceItem.paymentGrossPence === null
-        || evidenceItem.paymentNetPence === null) {
-        const proposal = unchangedProposal(snapshot, 'PENDING', 'ETSY_PAYMENT_API')
-        plans.push({
-          snapshot,
-          proposal,
-          allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-          changed: false,
-          preserveStatementImportLink: false,
-        })
-        continue
-      }
-      const payment = allocatedPayment.get(snapshot.id)
-      if (!payment) {
-        throw new TypeError(`Payment evidence for ${evidenceItem.receiptId} is missing a complete aggregate`)
-      }
-      const adjustment = calculateFeeAdjustment({
-        etsyFees: snapshot.etsyFeesPence,
-        netRevenue: snapshot.netRevenuePence,
-        margin: snapshot.marginPence,
-      }, payment.feesPence)
-      const proposal: SaleFeeProposal = {
-        saleId: snapshot.id,
-        feeDeltaPence: adjustment.feeDeltaPence,
-        etsyFeesPence: adjustment.etsyFeesPence,
-        netRevenuePence: adjustment.netRevenuePence,
-        marginPence: adjustment.marginPence,
-        offsiteAdsAttributed: null,
-        offsiteAdsFeePence: snapshot.previousOffsiteAdsFeePence,
-        vatOnOffsiteAdsFeePence: snapshot.previousVatOnOffsiteAdsFeePence,
-        etsyPaymentGrossPence: payment.grossPence,
-        etsyPaymentFeesPence: payment.feesPence,
-        etsyPaymentNetPence: payment.netPence,
-        etsyManualResolutionNote: snapshot.etsyManualResolutionNote ?? null,
-        status: 'PAYMENT_SYNCED',
-        source: 'ETSY_PAYMENT_API',
-      }
-      plans.push({
-        snapshot,
-        proposal,
-        allocation: { saleId: snapshot.id, offsiteAdsFeePence: 0, vatOnOffsiteAdsFeePence: 0 },
-        changed: proposalChanged(snapshot, proposal),
-        preserveStatementImportLink: false,
-      })
-    }
-    salePlans.push(...plans)
-    const change = paymentChange(evidenceItem.receiptId, grouped, plans)
-    changes.push(change)
-    summary.oldFeesPence = addPence([summary.oldFeesPence, change.oldFeesPence!], 'summary old fees')
-    summary.newFeesPence = addPence([summary.newFeesPence, change.newFeesPence!], 'summary new fees')
-    summary.marginDeltaPence = addPence([summary.marginDeltaPence, change.marginDeltaPence], 'summary margin delta')
-    for (const plan of plans) {
-      if (plan.changed) summary.changed += 1
-      else summary.unchanged += 1
-    }
-  }
-
-  const fingerprint = fingerprintReconciliationInput(evidence, snapshots)
-  if (expectedFingerprint !== undefined && fingerprint !== expectedFingerprint) {
-    throw new StatementReconciliationConflictError(
-      'Payment preview is stale; reload sale state and preview again before applying',
-    )
-  }
-  if (salePlans.length === 0) {
-    return {
-      fingerprint,
-      statementChecksum: null,
-      receiptIds: evidence.map((item) => item.receiptId).sort(),
-      summary,
-      changes,
-      applied: false,
-    }
-  }
-  if (!isPaymentFeeValidationEnabled()) {
-    return {
-      fingerprint,
-      statementChecksum: null,
-      receiptIds: evidence.map((item) => item.receiptId).sort(),
-      summary,
-      changes,
-      applied: false,
-    }
-  }
-  await db.transaction(async (tx) => {
-    for (const salePlan of salePlans) {
-      if (salePlan.changed) {
-        await tx.updateSale(
-          salePlan.snapshot.id,
-          salePlan.proposal,
-          null,
-          salePlan.snapshot.updatedAt,
-        )
-      }
-    }
-  })
-  return {
-    fingerprint,
-    statementChecksum: null,
-    receiptIds: evidence.map((item) => item.receiptId).sort(),
-    summary,
-    changes,
-    applied: salePlans.some((plan) => plan.changed),
-  }
-}
-
 function pounds(value: number | null): number | null {
   return value === null ? null : value / 100
 }
@@ -1214,6 +992,12 @@ export function createPrismaFeeReconciliationRepository(prisma: PrismaClient): F
               etsyFeeReconciledAt: new Date(),
               etsyStatementImportId: statementImportId,
               etsyManualResolutionNote: proposal.etsyManualResolutionNote,
+              // Even a credit requiring review must not be silently re-verified
+              // from the original month after a more recent statement arrived.
+              etsyLedgerShopId: null,
+              etsyLedgerNextCheckAt: null,
+              etsyLedgerAttempts: 0,
+              etsyLedgerNote: null,
             },
           })
           if (result.count !== 1) {

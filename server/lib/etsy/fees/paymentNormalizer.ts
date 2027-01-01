@@ -1,7 +1,7 @@
 import type { EtsyPayment, EtsyMoney } from '../types'
 import type { NormalizedOrderEvidence } from './types'
 
-export type PaymentNormalizationStatus = 'PENDING' | 'PAYMENT_SYNCED' | 'MANUAL_REVIEW'
+export type PaymentNormalizationStatus = 'PENDING' | 'MANUAL_REVIEW'
 
 export interface NormalizedReceiptPayments {
   receiptId: string
@@ -13,10 +13,6 @@ export interface NormalizedReceiptPayments {
 }
 
 const PAYMENT_SOURCE = 'ETSY_PAYMENT_API' as const
-
-export function isPaymentFeeValidationEnabled(): boolean {
-  return process.env.ETSY_PAYMENT_FEES_VALIDATED === 'true'
-}
 
 function emptyEvidence(receiptId: string): NormalizedOrderEvidence {
   return {
@@ -112,7 +108,6 @@ export function normalizeReceiptPayments(
   payments: readonly EtsyPayment[],
 ): NormalizedReceiptPayments {
   const receiptId = safeReceiptId(receiptIdInput)
-  const canApplyCanonicalFees = isPaymentFeeValidationEnabled()
 
   if (payments.length === 0) {
     return {
@@ -179,12 +174,12 @@ export function normalizeReceiptPayments(
     return {
       receiptId,
       evidence,
-      status: canApplyCanonicalFees ? 'PAYMENT_SYNCED' : 'PENDING',
-      canApplyCanonicalFees,
+      // amount_fees covers processing only. It must never replace total
+      // seller fees, even if an older deployment enabled the validation flag.
+      status: 'PENDING',
+      canApplyCanonicalFees: false,
       paymentCount: payments.length,
-      ...(canApplyCanonicalFees
-        ? {}
-        : { reason: 'Payment aggregate validation gate is disabled' }),
+      reason: 'Payment processing checked. The itemised ledger is needed to verify seller fees.',
     }
   } catch (error) {
     return manualResult(receiptId, payments.length, error instanceof Error ? error.message : 'Invalid Payment money value')

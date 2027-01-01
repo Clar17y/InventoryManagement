@@ -1,12 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   applyStatementReconciliation,
   createPrismaFeeReconciliationRepository,
   previewStatementReconciliation,
-  reconcileImportedPaymentEvidence,
   StatementReconciliationConflictError,
 } from '../../lib/etsy/fees/reconciliationService'
-import type { NormalizedOrderEvidence } from '../../lib/etsy/fees/types'
 import type { FeeReconciliationRepository } from '../../lib/etsy/fees/reconciliationService'
 import type { PrismaClient } from '@prisma/client'
 import {
@@ -98,14 +96,6 @@ function input(csv: string, allowStatementRevision = false) {
 }
 
 describe('Etsy statement reconciliation service', () => {
-  beforeEach(() => {
-    delete process.env.ETSY_PAYMENT_FEES_VALIDATED
-  })
-
-  afterEach(() => {
-    delete process.env.ETSY_PAYMENT_FEES_VALIDATED
-  })
-
   it('previews a statement without writing and shows exact profit deltas', async () => {
     const db = createFeeDbFixture({
       sales: [sale({
@@ -739,167 +729,54 @@ describe('Etsy statement reconciliation service', () => {
     expect(db.writeCount).toBe(0)
   })
 
-  it('reconciles imported Payment evidence without downgrading a statement-verified sale', async () => {
+  it.each([
+    [attributedCsv, 480, 96],
+    [changedOffsiteCsv, 400, 80],
+    [noOffsiteCsv, 0, 0],
+  ] as const)('lets CSV evidence supersede the ledger once, preserving other fees and the cost basis (%s)', async (csv, ad, vat) => {
     const db = createFeeDbFixture({
       sales: [sale({
-        id: 's1',
-        etsyOrderId: '4137418052',
-        etsyFeesPence: 976,
-        netRevenuePence: 3023,
-        marginPence: 1623,
-        previousOffsiteAdsFeePence: 480,
-        previousVatOnOffsiteAdsFeePence: 96,
-        status: 'STATEMENT_VERIFIED',
+        id: 's1', etsyOrderId: '4137418052', status: 'LEDGER_VERIFIED',
+        etsyFeeReconciliationSource: 'ETSY_LEDGER', offsiteAdsAttributed: true,
+        etsyFeesPence: 976, netRevenuePence: 3023, marginPence: 1623,
+        previousOffsiteAdsFeePence: 480, previousVatOnOffsiteAdsFeePence: 96,
       })],
     })
-    const evidence: NormalizedOrderEvidence = {
-      receiptId: '4137418052',
-      currency: 'GBP',
-      attributed: null,
-      offsiteAdsFeePence: null,
-      vatOnOffsiteAdsFeePence: null,
-      paymentGrossPence: 3999,
-      paymentFeesPence: 976,
-      paymentNetPence: 3023,
-      source: 'ETSY_PAYMENT_API',
+    const revisesLedger = ad !== 480 || vat !== 96
+    if (revisesLedger) {
+      await expect(previewStatementReconciliation(input(csv), db)).rejects.toBeInstanceOf(StatementReconciliationConflictError)
     }
-
-    const result = await reconcileImportedPaymentEvidence(evidence, db)
-
-    expect(result.changes[0]).toMatchObject({
-      receiptId: '4137418052',
-      outcome: 'unchanged',
-      newStatus: 'STATEMENT_VERIFIED',
-    })
+    const source = input(csv, revisesLedger)
+    const preview = await previewStatementReconciliation(source, db)
+    if (revisesLedger) {
+      await expect(applyStatementReconciliation({ ...input(csv), fingerprint: preview.fingerprint }, db))
+        .rejects.toBeInstanceOf(StatementReconciliationConflictError)
+    }
     expect(db.writeCount).toBe(0)
+    expect(preview.changes[0]).toMatchObject({
+      oldStatus: 'LEDGER_VERIFIED', newStatus: 'STATEMENT_VERIFIED',
+      newFeesPence: 400 + ad + vat, feeDeltaPence: ad + vat - 576,
+    })
+    const ready = { ...source, fingerprint: preview.fingerprint }
+    const result = await applyStatementReconciliation(ready, db)
+    expect(result.applied).toBe(true)
+    expect(db.sales[0]).toMatchObject({
+      status: 'STATEMENT_VERIFIED', etsyFeeReconciliationSource: 'ETSY_STATEMENT',
+      etsyFeesPence: 400 + ad + vat, netRevenuePence: 3599 - ad - vat,
+      marginPence: 2199 - ad - vat,
+    })
+    expect((await applyStatementReconciliation(ready, db)).duplicate).toBe(true)
+    expect(db.saleWriteCount).toBe(1)
   })
 
-  it('allocates Payment gross, fees, and net exactly across historical suffix rows', async () => {
-    process.env.ETSY_PAYMENT_FEES_VALIDATED = 'true'
-    const db = createFeeDbFixture({
-      sales: [
-        sale({
-          id: 's1',
-          etsyOrderId: '4137418052',
-          grossRevenuePence: 2999,
-          etsyFeesPence: 100,
-          netRevenuePence: 2899,
-          marginPence: 1899,
-        }),
-        sale({
-          id: 's2',
-          etsyOrderId: '4137418052-1',
-          grossRevenuePence: 1000,
-          etsyFeesPence: 50,
-          netRevenuePence: 950,
-          marginPence: 450,
-        }),
-      ],
-    })
-    const evidence: NormalizedOrderEvidence = {
-      receiptId: '4137418052',
-      currency: 'GBP',
-      attributed: null,
-      offsiteAdsFeePence: null,
-      vatOnOffsiteAdsFeePence: null,
-      paymentGrossPence: 3999,
-      paymentFeesPence: 600,
-      paymentNetPence: 3399,
-      source: 'ETSY_PAYMENT_API',
-    }
-
-    const result = await reconcileImportedPaymentEvidence(evidence, db)
-
-    expect(result.changes[0]).toMatchObject({
-      receiptId: '4137418052',
-      saleIds: ['s1', 's2'],
-      oldFeesPence: 150,
-      newFeesPence: 600,
-    })
-    expect(db.sales.map((snapshot) => ({
-      id: snapshot.id,
-      etsyPaymentGrossPence: snapshot.etsyPaymentGrossPence,
-      etsyPaymentFeesPence: snapshot.etsyPaymentFeesPence,
-      etsyPaymentNetPence: snapshot.etsyPaymentNetPence,
-      etsyFeesPence: snapshot.etsyFeesPence,
-      netRevenuePence: snapshot.netRevenuePence,
-    }))).toEqual([
-      {
-        id: 's1',
-        etsyPaymentGrossPence: 2999,
-        etsyPaymentFeesPence: 450,
-        etsyPaymentNetPence: 2549,
-        etsyFeesPence: 450,
-        netRevenuePence: 2549,
-      },
-      {
-        id: 's2',
-        etsyPaymentGrossPence: 1000,
-        etsyPaymentFeesPence: 150,
-        etsyPaymentNetPence: 850,
-        etsyFeesPence: 150,
-        netRevenuePence: 850,
-      },
-    ])
-    expect(db.sales.reduce((sum, snapshot) => sum + (snapshot.etsyPaymentFeesPence ?? 0), 0)).toBe(600)
-    expect(db.sales.reduce((sum, snapshot) => sum + (snapshot.etsyPaymentNetPence ?? 0), 0)).toBe(3399)
-  })
-
-  it('rewrites copied full Payment aggregates on already-synced suffix rows', async () => {
-    process.env.ETSY_PAYMENT_FEES_VALIDATED = 'true'
-    const db = createFeeDbFixture({
-      sales: [
-        sale({
-          id: 's1',
-          etsyOrderId: '4137418052',
-          grossRevenuePence: 2999,
-          etsyFeesPence: 450,
-          netRevenuePence: 2549,
-          marginPence: 1549,
-          status: 'PAYMENT_SYNCED',
-          etsyPaymentGrossPence: 3999,
-          etsyPaymentFeesPence: 600,
-          etsyPaymentNetPence: 3399,
-        }),
-        sale({
-          id: 's2',
-          etsyOrderId: '4137418052-1',
-          grossRevenuePence: 1000,
-          etsyFeesPence: 150,
-          netRevenuePence: 850,
-          marginPence: 350,
-          status: 'PAYMENT_SYNCED',
-          etsyPaymentGrossPence: 3999,
-          etsyPaymentFeesPence: 600,
-          etsyPaymentNetPence: 3399,
-        }),
-      ],
-    })
-    const evidence: NormalizedOrderEvidence = {
-      receiptId: '4137418052',
-      currency: 'GBP',
-      attributed: null,
-      offsiteAdsFeePence: null,
-      vatOnOffsiteAdsFeePence: null,
-      paymentGrossPence: 3999,
-      paymentFeesPence: 600,
-      paymentNetPence: 3399,
-      source: 'ETSY_PAYMENT_API',
-    }
-
-    const result = await reconcileImportedPaymentEvidence(evidence, db)
-
-    expect(result).toMatchObject({ applied: true })
-    expect(db.writeCount).toBe(2)
-    expect(db.sales.map((snapshot) => ({
-      id: snapshot.id,
-      etsyPaymentGrossPence: snapshot.etsyPaymentGrossPence,
-      etsyPaymentFeesPence: snapshot.etsyPaymentFeesPence,
-      etsyPaymentNetPence: snapshot.etsyPaymentNetPence,
-    }))).toEqual([
-      { id: 's1', etsyPaymentGrossPence: 2999, etsyPaymentFeesPence: 450, etsyPaymentNetPence: 2549 },
-      { id: 's2', etsyPaymentGrossPence: 1000, etsyPaymentFeesPence: 150, etsyPaymentNetPence: 850 },
-    ])
+  it.each(['PENDING', 'MANUAL_REVIEW'] as const)('protects the last verified ad charge during a %s ledger recheck', async status => {
+    const db = createFeeDbFixture({ sales: [sale({
+      id: 's1', etsyOrderId: '4137418052', status, etsyFeeReconciliationSource: 'ETSY_LEDGER',
+      offsiteAdsAttributed: true, previousOffsiteAdsFeePence: 480, previousVatOnOffsiteAdsFeePence: 96,
+    })] })
+    await expect(previewStatementReconciliation(input(noOffsiteCsv), db))
+      .rejects.toBeInstanceOf(StatementReconciliationConflictError)
+    expect(db.writeCount).toBe(0)
   })
 
   it('round-trips the complete persisted summary through the Prisma adapter', async () => {

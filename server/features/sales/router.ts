@@ -158,7 +158,7 @@ router.post('/preview', async (req, res) => {
       : null
 
     const estimatedFees = calculateEtsyFees({
-      grossRevenue: totalGross,
+      itemSubtotal: totalGross,
       postageCharged,
       saleChannel,
       feeConfig,
@@ -212,7 +212,7 @@ router.post('/', async (req, res) => {
     // Calculate fees based on channel
     const { transactionFee, postageTransactionFee, regulatoryFee, processingFee, vatOnProcessingFee, listingFee, etsyFees } =
       calculateEtsyFees({
-        grossRevenue: data.grossRevenue,
+        itemSubtotal: data.grossRevenue,
         postageCharged: data.postageCharged,
         saleChannel: data.saleChannel,
         feeConfig,

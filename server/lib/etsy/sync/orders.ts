@@ -6,7 +6,7 @@ import {
   type AllocationOverridesByNeedKey,
   type OrderLine,
 } from './orderStock';
-import { calculateEtsyFees, calculatePackagingOverhead, SaleChannel } from '../../sales/fees';
+import { calculateEtsyFees, calculatePackagingOverhead } from '../../sales/fees';
 import {
   logWorkflow,
   startLogSession,
@@ -17,11 +17,7 @@ import { getListingInventoryCached } from '../inventoryCache';
 import { hasDuplicateEtsySku } from '../matching';
 import type { EtsyReceipt, EtsyTransaction } from '../types';
 import { decodeHtmlEntities } from '../utils';
-import {
-  applyPaymentReconciliation,
-  previewPaymentReconciliation,
-} from '../fees/paymentReconciliation';
-import { createPrismaFeeReconciliationRepository } from '../fees/reconciliationService';
+import { wakeLedgerQueue } from '../fees/ledgerQueue';
 import type {
   EtsyOrderFailure,
   EtsyOrderFeeReconciliation,
@@ -29,113 +25,6 @@ import type {
 } from '#contracts/domain/etsy';
 
 type SkuFallbackSafetyCache = Map<string, Promise<boolean>>
-
-/**
- * Reconcile one newly-created Etsy sale after its stock/sale transaction has
- * committed. Payment lookup and normalization are deliberately best effort:
- * a failed lookup must never undo a successful local import.
- */
-async function reconcileImportedSaleFees(
-  saleId: string,
-  receiptId: number,
-): Promise<EtsyOrderFeeReconciliation> {
-  try {
-    const db = createPrismaFeeReconciliationRepository(prisma);
-    const input = { receiptIds: [String(receiptId)] };
-    const preview = await previewPaymentReconciliation(input, {
-      client: etsyClient,
-      db,
-    });
-    const change = preview.changes.find((candidate) => candidate.receiptId === String(receiptId));
-    const failure = preview.failures.find((candidate) => candidate.receiptId === String(receiptId));
-    let status = change?.newStatus ?? failure?.status ?? 'PENDING';
-    let message = failure?.message ?? change?.message;
-
-    // Only validated Payment evidence is allowed to update canonical money.
-    // The apply path refetches evidence and checks the sale snapshot fingerprint.
-    if (status === 'PAYMENT_SYNCED' && preview.canApplyCanonicalFees) {
-      const applied = await applyPaymentReconciliation(
-        { receiptIds: input.receiptIds, fingerprint: preview.fingerprint },
-        { client: etsyClient, db },
-      );
-      const appliedChange = applied.changes.find((candidate) => candidate.receiptId === String(receiptId));
-      status = appliedChange?.newStatus ?? status;
-      message = applied.failures.find((candidate) => candidate.receiptId === String(receiptId))?.message
-        ?? appliedChange?.message
-        ?? message;
-    }
-
-    // Invalid/ambiguous Payment evidence is retained as a manual-review state.
-    // This update is outside the import transaction and is itself best effort.
-    if (status === 'MANUAL_REVIEW') {
-      try {
-        await prisma.sale.updateMany({
-          where: {
-            id: saleId,
-            etsyFeeReconciliationStatus: { not: 'STATEMENT_VERIFIED' },
-          },
-          data: {
-            etsyFeeReconciliationStatus: 'MANUAL_REVIEW',
-            etsyFeeReconciliationSource: 'ETSY_PAYMENT_API',
-            etsyFeeReconciledAt: new Date(),
-          },
-        });
-
-        // Statement reconciliation is authoritative. Re-read after the
-        // guarded write so a concurrent statement update wins in the result
-        // returned to the importer as well as in the database.
-        const authoritativeSale = await prisma.sale.findUnique({
-          where: { id: saleId },
-          select: { etsyFeeReconciliationStatus: true },
-        });
-        if (authoritativeSale) {
-          status = authoritativeSale.etsyFeeReconciliationStatus;
-        }
-      } catch (error) {
-        const updateMessage = error instanceof Error ? error.message : String(error);
-        logWorkflow('IMPORT:RECONCILIATION', 'Could not persist manual Payment review status', {
-          saleId,
-          receiptId,
-          error: updateMessage,
-        });
-        message = message ? `${message}; ${updateMessage}` : updateMessage;
-      }
-    }
-
-    return message ? { status, message } : { status };
-  } catch (error) {
-    logWorkflow('IMPORT:RECONCILIATION', 'Payment reconciliation failed', {
-      saleId,
-      receiptId,
-      error: error instanceof Error ? { message: error.message, stack: error.stack } : error,
-    });
-    return {
-      status: 'PENDING',
-      message: error instanceof Error ? error.message : 'Payment reconciliation unavailable',
-    };
-  }
-}
-
-/**
- * Start best-effort Payment reconciliation after the committed import has
- * returned its response. The scheduler owns the final rejection boundary so
- * an unexpected reconciliation error cannot become an unhandled rejection.
- */
-export function scheduleImportedSaleFeeReconciliation(saleId: string, receiptId: number): void {
-  setTimeout(() => {
-    void reconcileImportedSaleFees(saleId, receiptId).catch((error: unknown) => {
-      try {
-        logWorkflow('IMPORT:RECONCILIATION', 'Unexpected scheduled Payment reconciliation failure', {
-          saleId,
-          receiptId,
-          error: error instanceof Error ? { message: error.message, stack: error.stack } : error,
-        });
-      } catch {
-        // Logging is best effort; never let the terminal boundary reject again.
-      }
-    });
-  }, 0);
-}
 
 async function canUseSkuFallbackForTransaction(
   tx: Pick<EtsyTransaction, 'listing_id' | 'sku'>,
@@ -330,7 +219,7 @@ export async function importOrder(
     const thirtyDaysAgo = Math.floor(
       (Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000
     );
-    const { receipts } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
+    const { receipts, shopId } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
     const receipt = receipts.find((r) => r.receipt_id === receiptId);
 
     logWorkflow('IMPORT', 'Receipt lookup result', {
@@ -359,10 +248,9 @@ export async function importOrder(
     const overheads = await prisma.packagingOverhead.findMany({ where: { isActive: true } });
     const { saleResult, lineCount, variantFallbackWarnings } = await processReceiptImport(
       receipt, postageCost, isHistorical, feeConfig, calculatePackagingOverhead(overheads),
-      { allocationOverrides, reduceIndicativeQuantity: true }
+      { shopId, allocationOverrides, reduceIndicativeQuantity: true }
     );
 
-    scheduleImportedSaleFeeReconciliation(saleResult.id, receiptId);
     const feeReconciliation: EtsyOrderFeeReconciliation = { status: 'PENDING' };
 
     endLogSession(sessionId, {
@@ -429,7 +317,7 @@ export async function importOrdersBulk(
 
     // Fetch ALL receipts once from Etsy
     const thirtyDaysAgo = Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000);
-    const { receipts } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
+    const { receipts, shopId } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
 
     logWorkflow('BULK_IMPORT', `Fetched ${receipts.length} receipts from Etsy (single API call)`);
 
@@ -487,10 +375,9 @@ export async function importOrdersBulk(
           isHistorical,
           feeConfig,
           packagingOverhead,
-          { reduceIndicativeQuantity: false }
+          { shopId, reduceIndicativeQuantity: false }
         );
         alreadyImported.add(String(receiptId));
-        scheduleImportedSaleFeeReconciliation(saleResult.id, receiptId);
         const feeReconciliation: EtsyOrderFeeReconciliation = { status: 'PENDING' };
         results.push({
           receiptId,
@@ -542,18 +429,25 @@ async function processReceiptImport(
   isHistorical: boolean,
   feeConfig: Awaited<ReturnType<typeof prisma.etsyFeeConfig.findFirst>>,
   packagingOverhead: number,
-  options: { allocationOverrides?: AllocationOverridesByNeedKey; reduceIndicativeQuantity: boolean }
+  options: { shopId?: string; allocationOverrides?: AllocationOverridesByNeedKey; reduceIndicativeQuantity: boolean }
 ) {
   const postageCharged = receipt.total_shipping_cost.amount / receipt.total_shipping_cost.divisor;
   const subtotal = receipt.subtotal.amount / receipt.subtotal.divisor;
   const grossRevenue = subtotal + postageCharged;
+  // The fee calculator adds delivery to the item subtotal once. The stored
+  // gross and margin still include what the buyer paid for delivery.
   const fees = calculateEtsyFees({
-    grossRevenue,
+    itemSubtotal: subtotal,
     postageCharged,
-    saleChannel: 'etsy' as SaleChannel,
+    saleChannel: 'etsy',
     feeConfig,
   });
 
+  const saleDate = new Date(receipt.create_timestamp * 1000);
+  const shopId = options.shopId && /^[1-9]\d*$/.test(options.shopId) ? options.shopId : null;
+  // Etsy posts fees after payment. Keep the first check durable even if the
+  // server exits immediately after committing this sale.
+  const firstCheck = shopId ? new Date(Math.max(Date.now(), saleDate.getTime() + 120_000)) : null;
   const lineMetas: OrderLine[] = [];
   const missingMappings: string[] = [];
   const variantFallbackWarnings: string[] = [];
@@ -762,7 +656,10 @@ async function processReceiptImport(
 
     return tx.sale.create({
       data: {
-        saleDate: new Date(receipt.create_timestamp * 1000),
+        saleDate,
+        etsyLedgerShopId: shopId,
+        etsyLedgerNextCheckAt: firstCheck,
+        etsyLedgerNote: shopId ? null : 'This order has no linked shop. Check the monthly statement.',
         grossRevenue,
         etsyOrderId: String(receipt.receipt_id),
         saleChannel: 'etsy',
@@ -787,5 +684,14 @@ async function processReceiptImport(
       },
     });
   });
+  if (firstCheck) {
+    try {
+      wakeLedgerQueue();
+    } catch {
+      // The sale and its due date are already durable. Never report a failed
+      // import because a background worker couldn't be woken.
+      console.warn('Etsy fee check saved for the next queue run.');
+    }
+  }
   return { saleResult, lineCount: lineMetas.length, variantFallbackWarnings };
 }

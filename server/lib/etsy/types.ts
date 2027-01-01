@@ -170,7 +170,18 @@ export interface EtsyTokenResponse {
 // Core Client Interface (no auth methods)
 // =============================================================================
 
+/** Untrusted API payloads are validated together at the ledger boundary. */
+export interface EtsyLedgerApi {
+  getReceipt(shopId: string, receiptId: number): Promise<unknown>;
+  getPayments(shopId: string, receiptId: number): Promise<unknown>;
+  getEntries(shopId: string, minCreated: number, maxCreated: number, offset: number): Promise<unknown>;
+}
+
+export const ETSY_LEDGER_PAGE_SIZE = 100;
+
 export interface IEtsyClient {
+  /** Absent on mock clients and older integrations. */
+  readonly ledger?: EtsyLedgerApi;
   getShop(): Promise<EtsyShop>;
   getActiveListings(
     limit?: number,
@@ -187,7 +198,7 @@ export interface IEtsyClient {
   getReceipts(
     minCreated?: number,
     limit?: number
-  ): Promise<{ receipts: EtsyReceipt[]; count: number }>;
+  ): Promise<{ receipts: EtsyReceipt[]; count: number; shopId?: string }>;
   getPaymentsForReceipt(receiptId: number): Promise<EtsyPayment[]>;
   isConnected(): Promise<boolean>;
   disconnect(): Promise<void>;

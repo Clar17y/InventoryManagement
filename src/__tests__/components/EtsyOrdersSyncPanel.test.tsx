@@ -119,13 +119,13 @@ describe('EtsyOrdersSyncPanel', () => {
     mockImportOrder.mockResolvedValue({
       success: true,
       sale: { id: 'sale-1', etsyOrderId: '12345', totalCost: 0, margin: 0, lines: 1 },
-      feeReconciliation: { status: 'PAYMENT_SYNCED' },
+      feeReconciliation: { status: 'LEDGER_VERIFIED' },
     })
     mockImportOrdersBulk.mockResolvedValue({
       success: true,
       imported: 1,
       failed: 0,
-      results: [{ receiptId: 12345, success: true, saleId: 'sale-1', feeReconciliation: { status: 'PAYMENT_SYNCED' } }],
+      results: [{ receiptId: 12345, success: true, saleId: 'sale-1', feeReconciliation: { status: 'PENDING' } }],
     })
     mockGetFeeReconciliationSummary.mockResolvedValue({
       counts: {
@@ -262,7 +262,7 @@ describe('EtsyOrdersSyncPanel', () => {
     })
     for (const id of [22, 33, 44]) await user.click(card(id).getByRole('checkbox'))
     await user.click(screen.getByRole('button', { name: 'Import Selected (3)' }))
-    expect(await screen.findByText('Imported 1 of 3 orders. 2 failed · Fees pending')).toBeVisible()
+    expect(await screen.findByText('Imported 1 of 3 orders. 2 failed · Fees pending – we’ll check automatically')).toBeVisible()
     expect(screen.queryByText('Order #22')).toBeNull()
     expect(screen.getAllByRole('article')[0]).toHaveAccessibleName('Order #33')
     await user.click(screen.getByText('2 orders need attention'))
@@ -316,7 +316,7 @@ describe('EtsyOrdersSyncPanel', () => {
     })
     for (const id of [11, 22, 33, 44]) await user.click(card(id).getByRole('checkbox'))
     await user.click(screen.getByText('Import Selected (4)'))
-    expect(screen.getByText('Imported 3 of 4 orders. 1 failed · Fees pending')).toBeVisible()
+    expect(screen.getByText(/Imported 3 of 4 orders. 1 failed · Fees pending/)).toHaveTextContent('Payment processing only – fees unverified')
     expect(screen.getByText(/Etsy option couldn’t be matched.*Category stock used for #11, #33\.$/)).toBeVisible()
     expect(screen.queryByText(/97890/)).toBeNull()
     expect(screen.getByText('1 order needs attention')).toBeVisible()
@@ -326,7 +326,8 @@ describe('EtsyOrdersSyncPanel', () => {
       sale: { id: 'sale', etsyOrderId: '44', totalCost: 1, margin: 1, lines: 1 },
     })
     await user.click(card(44).getByText('Retry order #44'))
-    expect(screen.getByText('Imported order #44 · Fees checked')).toBeVisible()
+    expect(screen.getByText('Imported order #44 · Payment processing only – fees unverified')).toBeVisible()
+    expect(screen.queryByText(/Fees checked/)).toBeNull()
     expect(screen.getByText(/Category stock used for #44\.$/)).toBeVisible()
     expect(screen.queryByText(/97890|Retry order|needs attention|#11/)).toBeNull()
     expect(mockOnImportComplete).toHaveBeenCalledTimes(2)
@@ -706,7 +707,7 @@ describe('EtsyOrdersSyncPanel', () => {
         isHistorical: false,
       })
       expect(mockOnImportComplete).toHaveBeenCalled()
-      expect(screen.getByText(/Fees checked/)).toBeInTheDocument()
+      expect(screen.getByText(/Fees pending – we’ll check automatically/)).toBeInTheDocument()
     })
   })
 
@@ -751,6 +752,7 @@ describe('EtsyOrdersSyncPanel', () => {
     await user.click(screen.getByRole('button', { name: /import selected/i }))
 
     await screen.findByText(/Could not confirm the import/)
+    await user.click(screen.getByText('Optional payment processing check'))
     await user.click(screen.getByRole('button', { name: 'Check payment fees' }))
 
     await waitFor(() => {

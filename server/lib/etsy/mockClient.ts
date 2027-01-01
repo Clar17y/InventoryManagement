@@ -186,6 +186,9 @@ export class MockEtsyClient implements IEtsyClient {
     _currentInventory?: EtsyInventory,
     _options?: { skuOnProperty?: number[] }
   ): Promise<EtsyInventory> {
+    // Keep the real client's optional arguments, but use the mock's own inventory.
+    void _currentInventory;
+    void _options;
     this.checkConnected();
     this.maybeThrowError(listingId);
 
@@ -275,7 +278,7 @@ export class MockEtsyClient implements IEtsyClient {
   async getReceipts(
     minCreated?: number,
     limit = 25
-  ): Promise<{ receipts: EtsyReceipt[]; count: number }> {
+  ): Promise<{ receipts: EtsyReceipt[]; count: number; shopId: string }> {
     this.checkConnected();
     this.maybeThrowError();
 
@@ -298,6 +301,7 @@ export class MockEtsyClient implements IEtsyClient {
 
     // Return deep copies
     return {
+      shopId: String(this.shop.shop_id),
       receipts: paginated.map((r) => ({
         ...r,
         grandtotal: { ...r.grandtotal },

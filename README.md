@@ -65,7 +65,7 @@ Optional:
 
 - `ETSY_MODE=mock` to run without Etsy credentials
 - `ETSY_API_KEY` and `ETSY_REDIRECT_URI` for real Etsy integration
-- `ETSY_PAYMENT_FEES_VALIDATED=false` (keep disabled until the two-receipt Payment/statement validation in the [Etsy fee reconciliation runbook](docs/ETSY_OFFSITE_FEE_RUNBOOK.md) passes)
+- The Etsy connection already requests `transactions_r`. No extra token is needed for ledger checks. The retired `ETSY_PAYMENT_FEES_VALIDATED` flag has no effect.
 
 ## Auth
 
@@ -78,7 +78,7 @@ For local development only, you can bypass auth by setting either:
 
 ## Production (Single Server)
 
-The Express server can serve the built frontend from `dist/`. Generate Prisma Client and apply pending migrations before enabling the new server. The receipt import uses `20270101133700_add_stock_receipt_import` to recognise retries of the same draft. Include the entire `dist/ocr/` directory in the deployment. The scanner loads those assets only when a photo is selected.
+The Express server can serve the built frontend from `dist/`. Generate Prisma Client and apply pending migrations before enabling the new server. The receipt import uses `20270101133700_add_stock_receipt_import` to recognise retries of the same draft. Migration `20270101151000_etsy_ledger_verification` adds the automatic check schedule and verification fields without changing historical fees. Include the entire `dist/ocr/` directory in the deployment. The scanner loads those assets only when a photo is selected.
 
 ```bash
 npm run db:generate
@@ -119,7 +119,9 @@ The photo stays in the browser. The app looks up candidate product names in its 
 
 ### Etsy Offsite Ads fee reconciliation
 
-The guarded workflow is in **Sales → Import Etsy orders → Review fees**. Payment and statement previews are read-only; apply buttons require the current preview fingerprint. Keep `ETSY_PAYMENT_FEES_VALIDATED=false` until one attributed and one non-attributed receipt agree with their Etsy statement gross, fees, net, Offsite fee, VAT, signs, currency, and fee categories. The runbook is the required procedure before any production apply.
+New single and batch Etsy imports queue fee checks in the sale transaction. The server reads the connected shop’s ledger in the background, including the VAT linked to each fee. The fee estimate uses the item subtotal and adds delivery once. When verified, the order uses Etsy’s actual charges plus the existing listing estimate, shown separately. Shop-wide and renewal charges stay separate.
+
+Open **Sales → Import Etsy orders → Review fees** for counts and the monthly CSV fallback. **Verified by Etsy ledger** identifies completed checks. The app waits until 24 hours after the UK month ends or the latest relevant posting, whichever is later, before confirming there was no Offsite Ads fee. Expand an order needing attention for its reason and **Check again**. Refunds and ambiguous evidence can still require a statement or manual check. Payment-only results are diagnostic. See the [fee reconciliation runbook](docs/ETSY_OFFSITE_FEE_RUNBOOK.md) for rollout and recovery.
 
 ## License
 

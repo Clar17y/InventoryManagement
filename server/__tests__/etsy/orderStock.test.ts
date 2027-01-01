@@ -3,7 +3,8 @@ import { etsyOrderFailureSchema, etsyOrdersBulkImportResultSchema } from '#contr
 import { importOrder, importOrdersBulk } from '../../lib/etsy/sync/orders'
 import { SyncHttpError } from '../../lib/etsy/sync/errors'
 
-const { db, getReceipts, getPayments } = vi.hoisted(() => ({
+const { db, getReceipts, getPayments, wake } = vi.hoisted(() => ({
+  wake: vi.fn(),
   getReceipts: vi.fn(),
   getPayments: vi.fn(),
   db: {
@@ -20,6 +21,7 @@ const { db, getReceipts, getPayments } = vi.hoisted(() => ({
 }))
 
 vi.mock('../../lib/prisma', () => ({ prisma: db }))
+vi.mock('../../lib/etsy/fees/ledgerQueue', () => ({ wakeLedgerQueue: wake }))
 vi.mock('../../lib/etsyClient', () => ({
   etsyClient: { getReceipts, getPaymentsForReceipt: getPayments },
 }))
@@ -110,7 +112,7 @@ describe('Etsy order stock and failures', () => {
   })
 
   it('shares contract-valid shortage and mapping details across single and mixed bulk receipts', async () => {
-    getReceipts.mockResolvedValue({ receipts: [
+    getReceipts.mockResolvedValue({ shopId: '777', receipts: [
       receipt(1, item(10, 7), item(11, 7)),
       receipt(2, item(12), item(13)),
       receipt(3, item(14)),
@@ -173,7 +175,8 @@ describe('Etsy order stock and failures', () => {
       ],
     })
     expect(tx.sale.create).toHaveBeenCalledTimes(1)
-    expect(vi.getTimerCount()).toBe(1)
+    expect(wake).toHaveBeenCalledOnce()
+    expect(tx.sale.create.mock.calls[0][0].data.etsyLedgerShopId).toBe('777')
   })
 
   it('returns a specific code for absent and previously imported single orders', async () => {
@@ -500,7 +503,7 @@ describe('Etsy order stock and failures', () => {
     await expect(db.$transaction.mock.results[0].value).rejects.toBeInstanceOf(SyncHttpError)
     expect(tx.inventoryLot.updateMany).toHaveBeenCalledTimes(2)
     expect(tx.sale.create).not.toHaveBeenCalled()
-    expect(vi.getTimerCount()).toBe(0)
+    expect(wake).not.toHaveBeenCalled()
   })
 
   it.each([

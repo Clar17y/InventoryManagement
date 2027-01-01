@@ -167,15 +167,20 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
       }))
       const successes = outcomes.filter(row => row.success)
       const failed = outcomes.length - successes.length
-      const feesPending = successes.some(row =>
-        row.feeReconciliation?.status !== 'PAYMENT_SYNCED' && row.feeReconciliation?.status !== 'STATEMENT_VERIFIED')
+      const statuses = new Set(successes.map(row => row.feeReconciliation?.status))
+      const feeUpdates = []
+      if (statuses.has('PENDING')) feeUpdates.push('Fees pending – we’ll check automatically')
+      if (statuses.has('MANUAL_REVIEW')) feeUpdates.push('Fees need attention in Sales')
+      if (statuses.has('PAYMENT_SYNCED')) feeUpdates.push('Payment processing only – fees unverified')
+      if (statuses.has('LEDGER_VERIFIED') || statuses.has('STATEMENT_VERIFIED') || statuses.has('MANUALLY_VERIFIED')) {
+        feeUpdates.push('Fees checked')
+      }
       const summary = single
         ? `${failed ? 'Could not import' : 'Imported'} order #${receiptId}`
         : `Imported ${successes.length} of ${orders.length} ${orders.length === 1 ? 'order' : 'orders'}${failed ? `. ${failed} failed` : ''}`
-      const fees = feesPending ? 'Fees pending' : 'Fees checked'
       const warned = successes.filter(row => row.warnings?.length).map(row => `#${row.receiptId}`)
       setResult({
-        summary: successes.length ? `${summary} · ${fees}` : summary,
+        summary: [summary, ...feeUpdates].join(' · '),
         warning: warned.length
           ? `An Etsy option couldn’t be matched. ${isHistorical ? 'No stock deducted' : 'Category stock used'} for ${warned.join(', ')}.`
           : undefined,

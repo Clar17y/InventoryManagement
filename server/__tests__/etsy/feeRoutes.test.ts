@@ -31,6 +31,7 @@ function dependencies(): EtsyFeeRouterDependencies {
       NOT_APPLICABLE: 0,
       PENDING: 1,
       PAYMENT_SYNCED: 0,
+      LEDGER_VERIFIED: 0,
       STATEMENT_VERIFIED: 0,
       MANUALLY_VERIFIED: 0,
       MANUAL_REVIEW: 0,
@@ -425,6 +426,51 @@ describe('Etsy fee reconciliation routes', () => {
     expect(body.failures).toEqual([{ receiptId: '4137418052', status: 'PENDING', message: 'Etsy unavailable' }])
   })
 
+  it('queues one eligible sale and rejects unscoped attempts without invoking a payment or statement write', async () => {
+    const retryLedgerSale = vi.fn(async () => true)
+    const started = await startRouter({ ...dependencies(), retryLedgerSale })
+    activeServer = started.server
+    const saleId = 'cl12345678901234567890123'
+    const retry = (body: unknown) => fetch(started.baseUrl + '/reconcile/ledger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    for (const body of [{}, { saleId: 'invalid' }, { saleId, receiptId: '123456' }, { saleId, force: true }]) {
+      expect((await retry(body)).status).toBe(400)
+    }
+    expect(retryLedgerSale).not.toHaveBeenCalled()
+    const result = await retry({ saleId })
+    expect(result.status).toBe(202)
+    expect(await result.json()).toEqual({ queued: true })
+    expect(retryLedgerSale).toHaveBeenCalledExactlyOnceWith(saleId)
+    retryLedgerSale.mockResolvedValueOnce(false)
+    expect((await retry({ saleId })).status).toBe(409)
+    retryLedgerSale.mockRejectedValueOnce(new Error('internal details'))
+    const offline = await retry({ saleId })
+    expect(offline.status).toBe(503)
+    expect(await offline.text()).not.toContain('internal details')
+    expect(started.deps.paymentClient?.getPaymentsForReceipt).not.toHaveBeenCalled()
+  })
+
+  it('honours a legacy payment preview fingerprint without ever writing processing as total fees', async () => {
+    const started = await startRouter()
+    activeServer = started.server
+    vi.stubEnv('ETSY_PAYMENT_FEES_VALIDATED', 'true')
+    try {
+      const post = (action: string, body: unknown) => fetch(started.baseUrl + '/reconcile/payments/' + action, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      })
+      const receiptIds = ['4137418052']
+      const preview = await (await post('preview', { receiptIds })).json() as { fingerprint: string }
+      expect(preview).toMatchObject({ canApplyCanonicalFees: false })
+      const result = await post('apply', { receiptIds, fingerprint: preview.fingerprint })
+      expect(result.status).toBe(200)
+      expect(await result.json()).toMatchObject({ canApplyCanonicalFees: false, applied: false })
+      expect((started.deps.db as ReturnType<typeof createFeeDbFixture>).writeCount).toBe(0)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('returns reconciliation counts for every status', async () => {
     const started = await startRouter()
     activeServer = started.server
@@ -437,6 +483,7 @@ describe('Etsy fee reconciliation routes', () => {
       NOT_APPLICABLE: 0,
       PENDING: 1,
       PAYMENT_SYNCED: 0,
+      LEDGER_VERIFIED: 0,
       STATEMENT_VERIFIED: 0,
       MANUALLY_VERIFIED: 0,
       MANUAL_REVIEW: 0,
@@ -451,6 +498,7 @@ describe('Etsy fee reconciliation routes', () => {
       { status: 'PENDING' as const, count: 3 },
       { status: 'STATEMENT_VERIFIED' as const, count: 2 },
       { status: 'MANUALLY_VERIFIED' as const, count: 4 },
+      { status: 'LEDGER_VERIFIED' as const, count: 3 },
     ]))
     const started = await startRouter({
       ...dependencies(),
@@ -471,6 +519,7 @@ describe('Etsy fee reconciliation routes', () => {
       NOT_APPLICABLE: 0,
       PENDING: 3,
       PAYMENT_SYNCED: 0,
+      LEDGER_VERIFIED: 3,
       STATEMENT_VERIFIED: 2,
       MANUALLY_VERIFIED: 4,
       MANUAL_REVIEW: 0,

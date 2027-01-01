@@ -4,6 +4,7 @@ export const etsyFeeReconciliationStatusSchema = z.enum([
   'NOT_APPLICABLE',
   'PENDING',
   'PAYMENT_SYNCED',
+  'LEDGER_VERIFIED',
   'STATEMENT_VERIFIED',
   'MANUALLY_VERIFIED',
   'MANUAL_REVIEW',
@@ -11,6 +12,7 @@ export const etsyFeeReconciliationStatusSchema = z.enum([
 
 export const etsyFeeReconciliationSourceSchema = z.enum([
   'ETSY_PAYMENT_API',
+  'ETSY_LEDGER',
   'ETSY_STATEMENT',
   'MANUAL',
 ])
@@ -18,9 +20,8 @@ export const etsyFeeReconciliationSourceSchema = z.enum([
 export type EtsyFeeReconciliationStatus = z.infer<typeof etsyFeeReconciliationStatusSchema>
 export type EtsyFeeReconciliationSource = z.infer<typeof etsyFeeReconciliationSourceSchema>
 
-// Statuses whose Offsite fee evidence is still unresolved. STATEMENT_VERIFIED and
-// MANUALLY_VERIFIED are terminal, and NOT_APPLICABLE has no Etsy evidence to verify,
-// so all three are excluded from "needs verification" counts and from manual resolution.
+// Ledger, statement and manual checks resolve an order. Only these unresolved
+// statuses can appear in "needs verification" and use manual resolution.
 export const NEEDS_VERIFICATION_STATUSES = [
   'PENDING',
   'PAYMENT_SYNCED',
@@ -119,6 +120,7 @@ export const etsyFeeReconciliationStatusCountsSchema = z.object({
   NOT_APPLICABLE: z.number().int().nonnegative(),
   PENDING: z.number().int().nonnegative(),
   PAYMENT_SYNCED: z.number().int().nonnegative(),
+  LEDGER_VERIFIED: z.number().int().nonnegative().optional(),
   STATEMENT_VERIFIED: z.number().int().nonnegative(),
   MANUALLY_VERIFIED: z.number().int().nonnegative(),
   MANUAL_REVIEW: z.number().int().nonnegative(),

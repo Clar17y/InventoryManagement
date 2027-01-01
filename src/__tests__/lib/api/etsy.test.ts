@@ -30,6 +30,7 @@ import {
 } from '#contracts/routes/etsySync'
 import {
   etsyFeeReconciliationSummaryResponseSchema,
+  etsyLedgerRetryResponseSchema,
   etsyPaymentFeeApplyResponseSchema,
   etsyPaymentFeePreviewResponseSchema,
   etsyStatementFeeApplyResponseSchema,
@@ -707,6 +708,18 @@ describe('etsy API', () => {
         '/etsy/fees/reconciliation-summary',
         etsyFeeReconciliationSummaryResponseSchema,
       )
+    })
+
+    it('queues a ledger check using only the sale ID and requires a positive acknowledgement', async () => {
+      const saleId = 'c123456789012345678901234'
+      mockRequestWithSchema.mockResolvedValue({ queued: true })
+      await expect(etsy.retryLedgerSale(saleId)).resolves.toEqual({ queued: true })
+      expect(mockRequestWithSchema).toHaveBeenCalledWith(
+        '/etsy/fees/reconcile/ledger',
+        etsyLedgerRetryResponseSchema,
+        { method: 'POST', body: JSON.stringify({ saleId }) },
+      )
+      expect(etsyLedgerRetryResponseSchema.safeParse({ queued: false }).success).toBe(false)
     })
 
     it('previews Payment fees with the exact request body', async () => {

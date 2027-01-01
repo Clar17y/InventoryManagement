@@ -264,6 +264,7 @@ npm run test:server:run   # Single run (server only)
 
 | Date | Agent | Task | Status | Branch |
 |------|-------|------|--------|--------|
+| 2027-01-01 | Codex | Automatically verify Etsy ledger fees and correct the postage basis | Done | feature/sales-help-receipts |
 | 2027-01-01 | Codex | Explain and recover failed Etsy imports, scan purchase receipts into stock drafts | Done | feature/sales-help-receipts |
 | 2026-08-19 | Claude + reviewers | PR #42 review fixes (label clearing, refresh semantics, restore fallback, DRY helpers) | Done | codex/editable-settings |
 | 2026-08-19 | Codex + subagents | Editable settings, archive/restore, and audit history | Done | codex/editable-settings |
@@ -368,6 +369,13 @@ npm run test:server:run   # Single run (server only)
 ---
 
 ## Handoff Notes
+
+### 2027-01-01 · Automatic Etsy fee checks
+
+- [x] **Sales → Import Etsy orders** now estimates fees from the item subtotal and adds delivery once. Single and bulk imports save a check for the original shop in the sale transaction. The server resumes checks on startup. Checking fees cannot deduct stock again.
+- [x] **Sales → Show outstanding checks** lists unresolved sales. Open one for the reason, next check, fee breakdown or **Check again**. Verified GBP orders use matched ledger charges and VAT plus the separately labelled listing estimate. Missing Offsite Ads fees wait for UK month-end and late postings. A processing payment alone cannot update totals. Manual and statement evidence take precedence, with confirmation for conflicting statement revisions.
+- **Verification** from `1feaeee` passed 1,616 tests in 101 files with two workers and default timeouts. The final fee guidance and CSV conflict test passed the 48 affected tests. Production build, TypeScript (including server with `--rootDir .`), changed-file ESLint and whitespace checks passed. Disposable PostgreSQL applied all 23 migrations and preserved six existing reconciliation states with no jobs queued. Mock Etsy with PostgreSQL, Chromium and WebKit covered delayed dispatch, end-of-month orders posted the next month, ads and VAT, concurrent checks, a late CSV, retries, filters and unchanged stock. The receipt and mixed-order regression also passed.
+- **Rollout** needs regenerated Prisma Client and all pending migrations, including `20270101151000_etsy_ledger_verification`, before starting the new server. The real Etsy connection uses its existing read scope. Older saved sales stay untouched. See [the runbook](ETSY_OFFSITE_FEE_RUNBOOK.md) for historical exceptions and rollout. No production deployment, migration or backfill was performed.
 
 ### 2027-01-01 · Sales recovery and stock receipts
 

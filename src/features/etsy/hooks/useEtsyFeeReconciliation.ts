@@ -23,6 +23,12 @@ function isConflict(error: unknown): error is ApiError {
   )
 }
 
+function needsOriginalStatement(error: ApiError): boolean {
+  const { body } = error
+  return typeof body === 'object' && body !== null && 'code' in body
+    && body.code === 'STATEMENT_PREREQUISITE_REQUIRED'
+}
+
 async function readFileText(file: File): Promise<string> {
   if (typeof file.text === 'function') return file.text()
 
@@ -174,7 +180,9 @@ export function useEtsyFeeReconciliation({ onImportComplete }: UseEtsyFeeReconci
     } catch (previewError) {
       if (requestVersion !== statementSelectionVersion.current) return null
       if (isConflict(previewError)) {
-        setStatementRevisionRequired(true)
+        // Revision consent cannot supply a missing original statement.
+        if (needsOriginalStatement(previewError)) clearStatementPreview()
+        else setStatementRevisionRequired(true)
       }
       setStatementError(errorMessage(previewError, 'Failed to preview Etsy statement fees'))
       return null

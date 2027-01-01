@@ -346,6 +346,57 @@ describe('EtsyFeeReconciliationPanel', () => {
     expect(mockApplyStatement).not.toHaveBeenCalled()
   })
 
+  const prerequisiteError = () => new ApiError('Import the statement containing the original charge first', 409, {
+    code: 'STATEMENT_PREREQUISITE_REQUIRED',
+  })
+
+  it('asks for the original statement without offering a revision, then recovers with another file', async () => {
+    const user = userEvent.setup()
+    mockPreviewStatement.mockRejectedValueOnce(prerequisiteError())
+      .mockResolvedValueOnce(statementPreviewWithoutRevision)
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await user.type(screen.getByLabelText('Statement month'), '2025-08')
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['credit'], 'credit.csv', { type: 'text/csv' }))
+    await user.click(screen.getByRole('button', { name: 'Preview statement' }))
+
+    expect(await screen.findByText(/original charge first/)).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: /confirm statement revision/i })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeDisabled()
+
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }))
+    expect(screen.queryByText(/original charge first/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Preview statement' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply statement changes' })).toBeEnabled())
+    expect(mockPreviewStatement.mock.lastCall?.[0]).not.toHaveProperty('allowStatementRevision')
+  })
+
+  it.each(['preview', 'apply'] as const)('drops earlier consent and the saved preview when %s needs the original statement', async action => {
+    const user = userEvent.setup()
+    render(<EtsyFeeReconciliationPanel onImportComplete={vi.fn()} />)
+    await user.type(screen.getByLabelText('Statement month'), '2025-08')
+    await user.upload(screen.getByLabelText('Statement CSV file'), new File(['credit'], 'credit.csv', { type: 'text/csv' }))
+    const preview = screen.getByRole('button', { name: 'Preview statement' })
+    const apply = screen.getByRole('button', { name: 'Apply statement changes' })
+    await user.click(preview)
+    await user.click(await screen.findByRole('checkbox', { name: /confirm statement revision/i }))
+    await waitFor(() => expect(apply).toBeEnabled())
+
+    if (action === 'preview') mockPreviewStatement.mockRejectedValueOnce(prerequisiteError())
+    else mockApplyStatement.mockRejectedValueOnce(prerequisiteError())
+    await user.click(action === 'preview' ? preview : apply)
+
+    expect(await screen.findByText(/original charge first/)).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: /confirm statement revision/i })).toBeNull()
+    expect(screen.queryByText('Matched 2')).toBeNull()
+    expect(apply).toBeDisabled()
+
+    await user.click(preview)
+    expect(await screen.findByText('Matched 2')).toBeVisible()
+    expect(mockPreviewStatement.mock.lastCall?.[0]).not.toHaveProperty('allowStatementRevision')
+    expect(screen.getByRole('checkbox', { name: /confirm statement revision/i })).not.toBeChecked()
+    expect(apply).toBeDisabled()
+  })
+
   it('clears a stale statement preview and disables apply after a 409', async () => {
     const user = userEvent.setup()
     mockPreviewStatement.mockResolvedValueOnce(statementPreviewWithoutRevision)

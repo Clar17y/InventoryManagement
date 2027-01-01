@@ -123,6 +123,17 @@ describe('Etsy ledger fee evidence', () => {
     expect(await read(order, close)).toMatchObject({ kind: 'review' })
   })
 
+  it('waits for a stable second page before verifying a charge', async () => {
+    const { read, ledger } = setup()
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+      ...row(100 + index, 'listing', -15, 'listing', 9000 + index), sequence_number: index,
+    }))
+    ledger.getEntries.mockResolvedValueOnce({ count: 101, results: firstPage })
+      .mockResolvedValueOnce({ count: 102, results: [] })
+    expect(await read(order, close)).toEqual({ kind: 'pending', reason: expect.any(String) })
+    expect(await read(order, close)).toEqual({ kind: 'verified', fees })
+  })
+
   it('requires a fee for every transaction even with all other evidence present', async () => {
     const { read, entries } = setup()
     entries.splice(5, 2)

@@ -226,6 +226,64 @@ describe('RealEtsyClient request safety', () => {
     expect(logApiError).not.toHaveBeenCalled();
   });
 
+  it('waits for reconnect on invalid_grant and resumes the due check on the same shop', async () => {
+    const expired = credentials({ shopId: '123', expiresAt: new Date(0) });
+    mockPrisma.etsyCredentials.findFirst.mockResolvedValue(expired);
+    const money = (amount: number) => ({ amount, currency_code: 'GBP', divisor: 100 });
+    const receipt = {
+      receipt_id: 456, shop_id: 123, status: 'completed', is_shipped: true, is_paid: true,
+      grandtotal: money(300), total_shipping_cost: money(0), subtotal: money(300),
+      transactions: [{ transaction_id: 42 }], create_timestamp: 1700000000,
+    };
+    const grantFailure = () => jsonResponse({ error: 'invalid_grant', error_description: expired.refreshToken }, 400);
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(grantFailure()).mockResolvedValueOnce(grantFailure())
+      .mockResolvedValueOnce(jsonResponse({ results: [receipt], count: 1 }))
+      .mockResolvedValueOnce(jsonResponse(receipt))
+      .mockResolvedValueOnce(jsonResponse({ results: [], count: 0 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new RealEtsyClient({ requestLimiter: new EtsyRequestLimiter({ delayMs: 0 }) });
+    const read = createLedgerReader(client);
+    const order = { shopId: '123', receiptId: '456', saleDate: new Date(1700000000000), grossPence: 300, postagePence: 0 };
+    const due = new Date(1700021610000);
+    await expect(client.getReceipts()).rejects.toMatchObject({
+      name: 'EtsyApiError', status: 401, message: 'Reconnect this Etsy account', details: undefined,
+    });
+    await expect(read(order, new Date(1700000010000))).resolves.toMatchObject({
+      kind: 'pending', reason: expect.stringContaining('Reconnect'), retryAt: due,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.etsyCredentials.findFirst).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.etsyCredentials.update).not.toHaveBeenCalled();
+    expect(mockPrisma.etsyCredentials.delete).not.toHaveBeenCalled();
+    expect(mockPrisma.etsyCredentials.deleteMany).not.toHaveBeenCalled();
+    expect(logApiError).not.toHaveBeenCalled();
+
+    mockPrisma.etsyCredentials.findFirst.mockResolvedValue(credentials({ shopId: '123', accessToken: 'user.reconnected' }));
+    await expect(client.getReceipts()).resolves.toEqual({ receipts: [receipt], count: 1, shopId: '123' });
+    await expect(read(order, due)).resolves.toMatchObject({ kind: 'pending', reason: expect.stringContaining('payment') });
+    for (const [url, options] of fetchMock.mock.calls.slice(2)) {
+      expect(url).toContain('/shops/123/');
+      expect(options?.headers).toMatchObject({ Authorization: 'Bearer user.reconnected' });
+    }
+  });
+
+  it.each([
+    [400, '{"error":"invalid_request","error_description":"invalid_grant"}'],
+    [400, 'invalid_grant private body'],
+    [400, 'null'],
+    [503, '{"error":"invalid_grant"}'],
+  ] as const)('keeps unrelated refresh errors private and distinct (%s, case %#)', async (status, body) => {
+    mockPrisma.etsyCredentials.findFirst.mockResolvedValue(credentials({ expiresAt: new Date(0) }));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status })));
+    const client = new RealEtsyClient({ requestLimiter: new EtsyRequestLimiter({ delayMs: 0 }) });
+    await expect(client.getReceipts()).rejects.toMatchObject({
+      status, message: 'Failed to refresh Etsy tokens', details: undefined,
+    });
+    expect(mockPrisma.etsyCredentials.update).not.toHaveBeenCalled();
+    expect(logApiError).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('respects Retry-After and retains credentials on a failed private read (refresh %s)', async refresh => {
     let clock = 0;
     const limiter = new EtsyRequestLimiter({ delayMs: 0 }, {

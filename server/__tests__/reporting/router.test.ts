@@ -229,7 +229,43 @@ describe('sales and analytics reporting routers', () => {
     expect(body.summary.unverifiedEtsySales).toBe(3)
   })
 
-  it('maps Decimal and null Offsite Ads sums without changing existing profit totals', async () => {
+  it('reports each Etsy charge once for a ledger-verified sale in the selected period', async () => {
+    // Same stored charges as the ledger reconciliation fixture, including the retained listing fee.
+    const etsyFees = 12.61
+    mockPrisma.$queryRaw.mockResolvedValue([])
+    mockPrisma.sale.aggregate.mockResolvedValue({
+      _sum: {
+        transactionFee: new Prisma.Decimal('2.20'),
+        postageTransactionFee: new Prisma.Decimal('0.26'),
+        regulatoryFee: new Prisma.Decimal('0.12'),
+        processingFee: new Prisma.Decimal('1.80'),
+        vatOnProcessingFee: new Prisma.Decimal('0.36'),
+        listingFee: new Prisma.Decimal('0.15'),
+        offsiteAdsFee: new Prisma.Decimal('6.00'),
+        vatOnOffsiteAdsFee: new Prisma.Decimal('1.20'),
+        vatOnSellerFees: new Prisma.Decimal('0.52'),
+      },
+    })
+    const baseUrl = await startServer()
+    const response = await fetch(`${baseUrl}/api/analytics/profit?startDate=2026-08-01&endDate=2026-08-01`)
+    expect(response.status).toBe(200)
+    expect(mockPrisma.sale.aggregate).toHaveBeenCalledTimes(1)
+    expect(mockPrisma.sale.aggregate).toHaveBeenCalledWith({
+      where: { saleDate: {
+        gte: new Date('2026-08-01T00:00:00.000'),
+        lte: new Date('2026-08-01T23:59:59.999'),
+      } },
+      _sum: expect.objectContaining({ vatOnSellerFees: true }),
+    })
+    const { feeBreakdown } = await response.json() as { feeBreakdown: Record<string, number> }
+    expect(feeBreakdown).toMatchObject({
+      transaction: 2.46, processing: 2.16, regulatory: 0.12, listing: 0.15,
+      offsiteAds: 6, offsiteAdsVat: 1.2, vatOnSellerFees: 0.52,
+    })
+    expect(Object.values(feeBreakdown).reduce((sum, fee) => sum + fee, 0)).toBeCloseTo(etsyFees, 2)
+  })
+
+  it('maps Decimal and null VAT sums without changing existing profit totals', async () => {
     mockPrisma.$queryRaw
       .mockResolvedValueOnce([
         { date: '2026-08-01', revenue: new Prisma.Decimal('100.00'), profit: new Prisma.Decimal('40.00') },
@@ -248,6 +284,7 @@ describe('sales and analytics reporting routers', () => {
         listingFee: new Prisma.Decimal('0.20'),
         offsiteAdsFee: new Prisma.Decimal('4.80'),
         vatOnOffsiteAdsFee: null,
+        vatOnSellerFees: null,
         postageCost: new Prisma.Decimal('1.10'),
         totalCost: new Prisma.Decimal('10.00'),
         packagingOverhead: new Prisma.Decimal('0.50'),
@@ -281,6 +318,7 @@ describe('sales and analytics reporting routers', () => {
       packaging: 0.5,
       offsiteAds: 4.8,
       offsiteAdsVat: 0,
+      vatOnSellerFees: 0,
     })
     expect(body.marginByHamper).toEqual([{
       name: 'Gift Hamper',

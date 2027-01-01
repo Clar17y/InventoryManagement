@@ -15,7 +15,7 @@ import {
 import { SyncHttpError } from './errors';
 import { getListingInventoryCached } from '../inventoryCache';
 import { hasDuplicateEtsySku } from '../matching';
-import type { EtsyReceipt, EtsyTransaction } from '../types';
+import { EtsyApiError, type EtsyReceipt, type EtsyTransaction } from '../types';
 import { decodeHtmlEntities } from '../utils';
 import { wakeLedgerQueue } from '../fees/ledgerQueue';
 import type {
@@ -73,19 +73,35 @@ function importFailure(error: unknown): SyncHttpError {
   return new SyncHttpError(500, { code: 'import_failed', error: 'Import failed' });
 }
 
+// This read precedes any writes, including the first order in a batch.
+async function fetchRecentReceipts() {
+  const thirtyDaysAgo = Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000);
+  try {
+    return await etsyClient.getReceipts(thirtyDaysAgo, 100);
+  } catch (error) {
+    if (error instanceof EtsyApiError && [401, 409].includes(error.status)) {
+      throw new SyncHttpError(409, {
+        code: 'etsy_reconnect_required', error: 'Reconnect this Etsy shop to load orders.',
+      });
+    }
+    throw error;
+  }
+}
+
+async function importedOrderIds(receiptIds: number[]) {
+  const ids = [...new Set(receiptIds.map(String))];
+  if (!ids.length) return new Set<string>();
+  const sales = await prisma.sale.findMany({
+    where: { etsyOrderId: { in: ids } },
+    select: { etsyOrderId: true },
+  });
+  return new Set(sales.map(sale => sale.etsyOrderId));
+}
+
 export async function getPendingOrders() {
   const sessionId = startLogSession('PENDING_ORDERS');
   try {
-    const thirtyDaysAgo = Math.floor(
-      (Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000
-    );
-    logWorkflow('PENDING', 'Fetching receipts from Etsy', {
-      minCreated: thirtyDaysAgo,
-      minCreatedDate: new Date(thirtyDaysAgo * 1000).toISOString(),
-      limit: 100,
-    });
-
-    const { receipts } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
+    const { receipts } = await fetchRecentReceipts();
     logWorkflow('PENDING', `Received ${receipts.length} receipts from Etsy`, {
       receiptIds: receipts.map((r) => r.receipt_id),
       receipts: receipts.map((r) => ({
@@ -110,19 +126,15 @@ export async function getPendingOrders() {
       })),
     });
 
-    const existingSales = await prisma.sale.findMany({
-      where: { etsyOrderId: { not: null } },
-      select: { etsyOrderId: true },
-    });
-    const importedOrderIds = new Set(existingSales.map((s) => s.etsyOrderId));
+    const paid = receipts.filter(receipt => receipt.is_paid);
+    const alreadyImported = await importedOrderIds(paid.map(receipt => receipt.receipt_id));
     logWorkflow('PENDING', 'Checked existing sales', {
-      importedCount: importedOrderIds.size,
-      importedIds: Array.from(importedOrderIds),
+      importedCount: alreadyImported.size,
+      importedIds: Array.from(alreadyImported),
     });
 
-    const pendingOrders = receipts
-      .filter((receipt) => receipt.is_paid)
-      .filter((receipt) => !importedOrderIds.has(String(receipt.receipt_id)))
+    const pendingOrders = paid
+      .filter((receipt) => !alreadyImported.has(String(receipt.receipt_id)))
       .map((receipt) => ({
         receiptId: receipt.receipt_id,
         buyerName: receipt.name,
@@ -216,10 +228,7 @@ export async function importOrder(
     }
 
     logWorkflow('IMPORT', 'Fetching receipt from Etsy API');
-    const thirtyDaysAgo = Math.floor(
-      (Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000
-    );
-    const { receipts, shopId } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
+    const { receipts, shopId } = await fetchRecentReceipts();
     const receipt = receipts.find((r) => r.receipt_id === receiptId);
 
     logWorkflow('IMPORT', 'Receipt lookup result', {
@@ -315,19 +324,12 @@ export async function importOrdersBulk(
       throw new SyncHttpError(400, { error: 'No orders provided' });
     }
 
-    // Fetch ALL receipts once from Etsy
-    const thirtyDaysAgo = Math.floor((Date.now() - 30 * 24 * 60 * 60 * 1000) / 1000);
-    const { receipts, shopId } = await etsyClient.getReceipts(thirtyDaysAgo, 100);
+    const { receipts, shopId } = await fetchRecentReceipts();
 
     logWorkflow('BULK_IMPORT', `Fetched ${receipts.length} receipts from Etsy (single API call)`);
 
     // Check for already imported orders
-    const receiptIds = orders.map(o => String(o.receiptId));
-    const existingSales = await prisma.sale.findMany({
-      where: { etsyOrderId: { in: receiptIds } },
-      select: { etsyOrderId: true },
-    });
-    const alreadyImported = new Set(existingSales.map(s => s.etsyOrderId));
+    const alreadyImported = await importedOrderIds(orders.map(order => order.receiptId));
 
     // Load fee config and overheads once
     const feeConfig = await prisma.etsyFeeConfig.findFirst({

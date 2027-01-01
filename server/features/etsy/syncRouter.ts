@@ -74,7 +74,10 @@ router.get('/orders/pending', async (req, res) => {
     try {
         const orders = await getPendingOrders();
         res.json({ orders });
-    } catch {
+    } catch (error) {
+        if (error instanceof SyncHttpError) {
+            return res.status(error.status).json(error.body);
+        }
         res.status(500).json({ error: 'Failed to fetch pending orders' });
     }
 });

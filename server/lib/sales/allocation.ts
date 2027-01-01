@@ -163,14 +163,9 @@ export function allocationLine(lot: LotWithProduct, amountInThousandths: number)
   }
 }
 
-export function allocateWithAvailability(
-  stock: Stock,
-  quantityNeeded: number,
-  pickRule: PickRule,
-  reserved?: ReadonlyMap<string, number>
-) {
-  const { categoryId, categoryName, isProductRestricted, unavailableProducts } = stock
-  const { eligibleProducts, reservedForOrder, lots } = getStockAvailability(stock, pickRule, reserved)
+function allocateStock(stock: Stock, quantityNeeded: number, pickRule: PickRule): RequirementAllocation {
+  const { categoryId, categoryName, isProductRestricted } = stock
+  const { eligibleProducts, lots } = getStockAvailability(stock, pickRule)
   const allocations: AllocationLine[] = []
   let remaining = thousandths(quantityNeeded)
   let totalCost = 0
@@ -185,7 +180,7 @@ export function allocateWithAvailability(
   }
 
   const mapped = isProductRestricted && eligibleProducts.length === 1 ? eligibleProducts[0] : undefined
-  const allocation: RequirementAllocation = {
+  return {
     categoryId,
     categoryName,
     ...(mapped && { productId: mapped.productId, productName: mapped.productName }),
@@ -194,7 +189,6 @@ export function allocateWithAvailability(
     totalCost,
     fulfilled: remaining <= 0,
   }
-  return { allocation, eligibleProducts, unavailableProducts, isProductRestricted, reservedForOrder }
 }
 
 export async function allocateStockForRequirement(
@@ -204,7 +198,7 @@ export async function allocateStockForRequirement(
   client: PrismaClientLike = prisma
 ): Promise<RequirementAllocation> {
   const stock = await loadStock(categoryId, null, client)
-  return allocateWithAvailability(stock, quantityNeeded, pickRule).allocation
+  return allocateStock(stock, quantityNeeded, pickRule)
 }
 
 export async function allocateStockForVariantRequirement(
@@ -215,5 +209,5 @@ export async function allocateStockForVariantRequirement(
   client: PrismaClientLike = prisma
 ): Promise<RequirementAllocation> {
   const stock = await loadStock(categoryId, variantId, client)
-  return allocateWithAvailability(stock, quantityNeeded, pickRule).allocation
+  return allocateStock(stock, quantityNeeded, pickRule)
 }

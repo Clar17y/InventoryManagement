@@ -235,6 +235,7 @@ router.get('/profit', async (req, res) => {
           listingFee: true,
           offsiteAdsFee: true,
           vatOnOffsiteAdsFee: true,
+          vatOnSellerFees: true,
           postageCost: true,
           totalCost: true,
           packagingOverhead: true,
@@ -318,6 +319,7 @@ router.get('/profit', async (req, res) => {
     const packaging = Number(feesAgg._sum.packagingOverhead) || 0
     const offsiteAds = Number(feesAgg._sum.offsiteAdsFee) || 0
     const offsiteAdsVat = Number(feesAgg._sum.vatOnOffsiteAdsFee) || 0
+    const vatOnSellerFees = Number(feesAgg._sum.vatOnSellerFees) || 0
 
     const marginByHamper = marginByHamperRows.map((r) => {
       const revenue = toNumber(r.revenue)
@@ -343,6 +345,7 @@ router.get('/profit', async (req, res) => {
         packaging,
         offsiteAds,
         offsiteAdsVat,
+        vatOnSellerFees,
       },
       marginByHamper,
     })

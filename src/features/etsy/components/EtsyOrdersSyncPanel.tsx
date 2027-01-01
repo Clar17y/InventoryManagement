@@ -21,7 +21,7 @@ function OpenPanel(props: EtsyOrdersSyncPanelProps & { recovery: OrderRecovery }
   const { recovery } = props
   const [status, setStatus] = useState<EtsyStatus>()
   const [error, setError] = useState<string>()
-  const [disconnecting, setDisconnecting] = useState(false)
+  const [accountBusy, setAccountBusy] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -35,24 +35,26 @@ function OpenPanel(props: EtsyOrdersSyncPanelProps & { recovery: OrderRecovery }
     }).catch(() => {
       if (!cancelled) {
         setError('Could not check the Etsy connection. Reopen Etsy Sync to try again.')
-        setStatus({ connected: false })
       }
     })
     return () => { cancelled = true }
   }, [recovery])
 
   async function connect() {
+    setAccountBusy(true)
+    setError(undefined)
     try {
       const { authUrl } = await etsy.initiateAuth()
       window.location.href = authUrl
     } catch {
       setError('Could not connect to Etsy. Please try again.')
+      setAccountBusy(false)
     }
   }
 
   async function disconnect() {
     if (!confirm('Disconnect from Etsy? You will need to reconnect to sync again.')) return
-    setDisconnecting(true)
+    setAccountBusy(true)
     setError(undefined)
     try {
       await etsy.disconnect()
@@ -61,7 +63,7 @@ function OpenPanel(props: EtsyOrdersSyncPanelProps & { recovery: OrderRecovery }
     } catch {
       setError('Could not disconnect from Etsy. Please try again.')
     } finally {
-      setDisconnecting(false)
+      setAccountBusy(false)
     }
   }
 
@@ -70,19 +72,19 @@ function OpenPanel(props: EtsyOrdersSyncPanelProps & { recovery: OrderRecovery }
       <div className="bg-white w-full max-w-2xl h-full overflow-y-auto animate-slide-in-right [&_button:disabled]:opacity-50">
         {error && <div role="alert" className="alert-danger m-4">{error}</div>}
         {status?.connected ? (
-          <ConnectedOrders {...props} status={status} disconnect={disconnect} disconnecting={disconnecting} />
+          <ConnectedOrders {...props} status={status} connect={connect} disconnect={disconnect} accountBusy={accountBusy} />
         ) : (
           <>
-            <Header onClose={props.onClose} />
+            <Header onClose={props.onClose} disabled={accountBusy} />
             <div className="text-center p-6">
               {!status ? (
-                <p role="status">Loading Etsy status…</p>
+                !error && <p role="status">Loading Etsy status…</p>
               ) : (
                 <>
                   <LinkIcon className="h-12 w-12 text-gray-300 mx-auto mb-4" />
                   <h3 className="text-lg font-medium mb-2">Connect to Etsy</h3>
                   <p className="text-sm text-gray-500 mb-6">Connect your Etsy shop to import pending orders as sales.</p>
-                  <button onClick={connect} className="btn-primary">Connect Etsy Shop</button>
+                  <button onClick={connect} disabled={accountBusy} className="btn-primary">Connect Etsy Shop</button>
                 </>
               )}
             </div>
@@ -112,19 +114,27 @@ function jumpTo(id: string) {
 }
 
 function ConnectedOrders({
-  status, disconnect, disconnecting, onClose, onImportComplete, registerFeeSummaryRefresh, recovery,
-}: EtsyOrdersSyncPanelProps & { status: EtsyStatus, disconnect: () => void, disconnecting: boolean, recovery: OrderRecovery }) {
+  status, connect, disconnect, accountBusy, onClose, onImportComplete, registerFeeSummaryRefresh, recovery,
+}: EtsyOrdersSyncPanelProps & {
+  status: EtsyStatus, connect: () => void, disconnect: () => void, accountBusy: boolean, recovery: OrderRecovery
+}) {
   const imports = useOrderImports(onImportComplete, recovery)
-  const { pending, selected, result, historical, operation, substitutions, error } = imports
+  const { pending, selected, result, historical, operation, substitutions, error, needsReconnect } = imports
   const problems = pending.filter(row => row.issue)
-  const busy = operation !== undefined || disconnecting
+  const busy = operation !== undefined || accountBusy
   const locked = busy || !!substitutions
   const invalid = selected.find(row => !validPostage(row.postage))
 
   return (
     <>
       <div className="sticky top-0 z-10 bg-white border-b border-gray-200">
-        <Header connected onClose={onClose} disabled={busy && operation !== 'loading'} />
+        <Header connected={!needsReconnect} onClose={onClose} disabled={busy && operation !== 'loading'} />
+        {needsReconnect && (
+          <div role="alert" className="px-4 py-2 bg-amber-50 text-amber-900 text-sm">
+            <p className="mb-2">Reconnect the same Etsy shop to load orders and resume automatic fee checks.</p>
+            <button type="button" onClick={connect} disabled={busy} className="btn-primary">Connect Etsy Shop</button>
+          </div>
+        )}
         <div role="status" className="text-sm">
           {result && <p className="px-4 pb-2 font-medium">{result.summary}</p>}
           {result?.warning && (
@@ -154,7 +164,7 @@ function ConnectedOrders({
           <button disabled={locked} onClick={disconnect} className="text-red-700">Disconnect</button>
         </div>
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <h3 className="font-semibold">Pending orders ({pending.length})</h3>
+          <h3 className="font-semibold">Pending orders{imports.loaded && ` (${pending.length})`}</h3>
           <button type="button" onClick={() => jumpTo('etsy-fees')} className="text-primary-700 text-sm underline">Review fees</button>
         </div>
         <label className={`flex items-start gap-3 rounded-lg p-3 text-sm ${historical ? 'bg-amber-100 text-amber-900' : 'bg-gray-50'}`}>
@@ -168,7 +178,7 @@ function ConnectedOrders({
           </span>
         </label>
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <button onClick={imports.refresh} disabled={locked} className="btn-secondary flex items-center gap-1">
+          <button onClick={imports.refresh} disabled={busy || (!!substitutions && !needsReconnect)} className="btn-secondary flex items-center gap-1">
             <ArrowPathIcon className={`h-4 w-4 ${operation === 'loading' ? 'animate-spin' : ''}`} />
             Refresh
           </button>
@@ -177,7 +187,7 @@ function ConnectedOrders({
           )}
           <button
             onClick={() => imports.importOrders()}
-            disabled={locked || !selected.length || !!invalid}
+            disabled={locked || needsReconnect || !selected.length || !!invalid}
             className="btn-primary grow"
           >
             {operation === 'bulk' ? 'Importing…' : `Import Selected (${selected.length})`}
@@ -185,8 +195,8 @@ function ConnectedOrders({
         </div>
         {invalid && <p className="text-sm text-red-800">Check postage for order #{invalid.order.receiptId}.</p>}
         {operation === 'loading' && <p role="status">Loading orders…</p>}
-        {pending.length > 0 || (!error && !busy) ? (
-          <EtsyPendingOrdersList imports={imports} busy={busy} />
+        {pending.length > 0 || (imports.loaded && !needsReconnect && !error && !busy) ? (
+          <EtsyPendingOrdersList imports={imports} busy={busy || needsReconnect} />
         ) : null}
         <div id="etsy-fees" tabIndex={-1} className="scroll-mt-48">
           <EtsyFeeReconciliationPanel onImportComplete={onImportComplete} registerSummaryRefresh={registerFeeSummaryRefresh} />

@@ -36,6 +36,7 @@ import { etsyClient } from '../../lib/etsyClient';
 import { wakeLedgerQueue } from '../../lib/etsy/fees/ledgerQueue';
 import { clearInventoryCache } from '../../lib/etsy/inventoryCache';
 import {
+    getPendingOrders,
     importOrder,
     importOrdersBulk,
 } from '../../lib/etsy/sync/orders';
@@ -136,6 +137,50 @@ describe('Order Import - Stock Decrement', () => {
         vi.useRealTimers();
         vi.restoreAllMocks();
         vi.unstubAllEnvs();
+    });
+
+    it('queries only paid receipt IDs from the 30-day page and preserves receipt order', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-07-01T10:00:00Z'));
+        const page = configureMinimalOrderImport(40);
+        const receipt = page.receipts[0];
+        page.receipts.push(
+            { ...receipt, receipt_id: 20, is_paid: false },
+            { ...receipt, receipt_id: 30 },
+            { ...receipt, receipt_id: 10 },
+        );
+        mockPrisma.sale.findMany.mockResolvedValueOnce([{ etsyOrderId: '30' }]);
+        const pending = await getPendingOrders();
+        expect(mockEtsyClient.getReceipts).toHaveBeenCalledWith(Date.parse('2026-06-01T10:00:00Z') / 1000, 100);
+        expect(mockPrisma.sale.findMany).toHaveBeenCalledExactlyOnceWith({
+            where: { etsyOrderId: { in: ['40', '30', '10'] } }, select: { etsyOrderId: true },
+        });
+        expect(pending.map(order => order.receiptId)).toEqual([40, 10]);
+    });
+
+    it.each([false, true])('skips the sales lookup with no paid receipts (empty %s)', async empty => {
+        const page = configureMinimalOrderImport(40);
+        page.receipts[0].is_paid = false;
+        if (empty) page.receipts.length = 0;
+        await expect(getPendingOrders()).resolves.toEqual([]);
+        expect(mockPrisma.sale.findMany).not.toHaveBeenCalled();
+    });
+
+    it('looks up unique requested IDs once and keeps duplicate, existing and missing results in order', async () => {
+        configureMinimalOrderImport(40);
+        mockPrisma.sale.findMany.mockResolvedValueOnce([{ etsyOrderId: '30' }]);
+        const orders = [40, 30, 40, 10].map(receiptId => ({ receiptId, postageCost: 0 }));
+        const result = await importOrdersBulk(orders);
+        expect(mockPrisma.sale.findMany).toHaveBeenCalledExactlyOnceWith({
+            where: { etsyOrderId: { in: ['40', '30', '10'] } }, select: { etsyOrderId: true },
+        });
+        expect(result.results).toMatchObject([
+            { receiptId: 40, success: true },
+            { receiptId: 30, success: false, code: 'already_imported' },
+            { receiptId: 40, success: false, code: 'already_imported' },
+            { receiptId: 10, success: false, code: 'receipt_not_found' },
+        ]);
+        expect(mockPrisma.$transaction).toHaveBeenCalledOnce();
     });
 
     it.each([

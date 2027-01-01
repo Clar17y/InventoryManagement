@@ -78,9 +78,13 @@ async function readEntries(
         throw new LedgerReview('The Etsy ledger has too many pages to verify automatically.')
       }
       pagesLeft--
-      if (page.data.count !== count || results.length !== Math.min(count - offset, ETSY_LEDGER_PAGE_SIZE)) {
-        throw new LedgerReview('The Etsy ledger changed or a page is incomplete.')
+      const expected = Math.min(count - offset, ETSY_LEDGER_PAGE_SIZE)
+      // Etsy can post a charge while we page through the period. Discard this
+      // snapshot and let the queue retry it from scratch with bounded backoff.
+      if (page.data.count !== count || results.length < expected) {
+        throw new Error('The Etsy ledger changed or a page is incomplete.')
       }
+      if (results.length > expected) throw new LedgerReview('The Etsy ledger contains more entries than expected.')
       for (const row of results) {
         if (row.created_timestamp < min || row.created_timestamp > max || rows.has(row.entry_id)) {
           throw new LedgerReview('The Etsy ledger contains duplicate entries or inconsistent dates.')

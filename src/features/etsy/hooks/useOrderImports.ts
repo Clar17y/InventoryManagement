@@ -32,12 +32,16 @@ export function validPostage(value: string) {
   return /^(?:\d+\.?\d{0,2}|\.\d{1,2})$/.test(value) && Number(value) <= maxPostage
 }
 
-function singleFailure(error: unknown): EtsyOrderFailure {
+function orderFailure(error: unknown): EtsyOrderFailure {
   if (error instanceof ApiError) {
     const parsed = etsyOrderFailureSchema.safeParse(error.body)
     if (parsed.success) return parsed.data
   }
   return {}
+}
+
+function requiresReconnect(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && orderFailure(error).code === 'etsy_reconnect_required'
 }
 
 // Keep structured recovery details only, including for older text-only responses.
@@ -54,6 +58,7 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
   const [loaded, setPending] = useState<PendingOrder[]>()
   const pending = loaded ?? []
   const [error, setError] = useState<string>()
+  const [needsReconnect, setNeedsReconnect] = useState(false)
   const [isHistorical, setHistorical] = useState(false)
   const [substitutions, setSubstitutions] = useState<Substitutions>()
   const [result, setResult] = useState<{ summary: string, warning?: string }>()
@@ -89,6 +94,8 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
         return { order, postage: Number(tier?.actualCost ?? order.shippingCost).toFixed(2) }
       })
       const saved = recovery.current?.rows
+      setNeedsReconnect(false)
+      setSubstitutions(draft => draft && incoming.some(row => row.order.receiptId === draft.receiptId) ? draft : undefined)
       setPending(previous => {
         if (!previous) return incoming.map(({ order, postage }) => {
           const row = saved?.get(order.receiptId)
@@ -103,8 +110,9 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
           return { ...row, order, postage: row?.edited ? row.postage : postage }
         })
       })
-    } catch {
-      setError('Could not load pending orders. Try refreshing again.')
+    } catch (err) {
+      if (requiresReconnect(err)) setNeedsReconnect(true)
+      else setError('Could not load pending orders. Try refreshing again.')
     } finally {
       busy.current = false
       setOperation(undefined)
@@ -133,7 +141,6 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
     busy.current = true
     setOperation(receiptId ?? 'bulk')
     setError(undefined)
-    setResult(undefined)
     try {
       let outcomes: ImportRow[]
       try {
@@ -147,7 +154,13 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
           outcomes = (await etsy.importOrdersBulk({ orders, isHistorical })).results
         }
       } catch (err) {
+        // Receipt lookup failed before any order was attempted. Keep retry details intact.
+        if (requiresReconnect(err)) {
+          setNeedsReconnect(true)
+          return
+        }
         if (!single) {
+          setResult(undefined)
           setError('Could not confirm the import. Refresh orders before trying again.')
           const attempted = new Set(orders.map(order => order.receiptId))
           setPending(previous => previous?.map(row => attempted.has(row.order.receiptId)
@@ -155,9 +168,10 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
             : row))
           return
         }
-        outcomes = [{ receiptId: single.order.receiptId, success: false, ...singleFailure(err) }]
+        outcomes = [{ receiptId: single.order.receiptId, success: false, ...orderFailure(err) }]
       }
 
+      setNeedsReconnect(false)
       setSubstitutions(undefined)
       const byId = new Map(outcomes.map(row => [row.receiptId, row]))
       setPending(previous => previous?.flatMap(row => {
@@ -199,7 +213,7 @@ export function useOrderImports(onImportComplete: () => void, recovery: OrderRec
   }
 
   return {
-    pending, selected, error, result, operation, historical: isHistorical, setHistorical,
+    pending, loaded: loaded !== undefined, selected, error, needsReconnect, result, operation, historical: isHistorical, setHistorical,
     substitutions, setSubstitutions, refresh, updateOrder, importOrders,
     selectAll: () => setPending(rows => rows?.map(row => ({ ...row, selected: true }))),
   }

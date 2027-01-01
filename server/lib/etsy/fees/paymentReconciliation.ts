@@ -53,19 +53,6 @@ export class PaymentReconciliationConflictError extends Error {
   }
 }
 
-function addSummary(target: FeeReconciliationSummary, source: FeeReconciliationSummary): void {
-  target.matched += source.matched
-  target.changed += source.changed
-  target.unchanged += source.unchanged
-  target.unmatched += source.unmatched
-  target.manualReview += source.manualReview
-  target.attributed += source.attributed
-  target.notAttributed += source.notAttributed
-  target.oldFeesPence += source.oldFeesPence
-  target.newFeesPence += source.newFeesPence
-  target.marginDeltaPence += source.marginDeltaPence
-}
-
 function baseReceiptId(etsyOrderId: string): string | null {
   const match = /^(\d+)(?:-\d+)?$/.exec(etsyOrderId)
   return match?.[1] ?? null
@@ -115,7 +102,7 @@ function penceTotal(snapshots: readonly SaleFeeSnapshot[], field: 'etsyFeesPence
   return snapshots.reduce((total, snapshot) => total + snapshot[field], 0)
 }
 
-function statusWithoutPayment(snapshots: readonly SaleFeeSnapshot[], manual: boolean): SaleFeeSnapshot['status'] | null {
+function statusWithoutPayment(snapshots: readonly SaleFeeSnapshot[], manual: boolean): SaleFeeSnapshot['status'] {
   if (snapshots.some((snapshot) => snapshot.status === 'STATEMENT_VERIFIED')) return 'STATEMENT_VERIFIED'
   if (snapshots.some((snapshot) => snapshot.status === 'MANUALLY_VERIFIED'
     || snapshot.etsyFeeReconciliationSource === 'MANUAL')) return 'MANUALLY_VERIFIED'
@@ -123,74 +110,50 @@ function statusWithoutPayment(snapshots: readonly SaleFeeSnapshot[], manual: boo
   if (manual) return 'MANUAL_REVIEW'
   if (snapshots.some((snapshot) => snapshot.status === 'MANUAL_REVIEW')) return 'MANUAL_REVIEW'
   if (snapshots.some((snapshot) => snapshot.status === 'PAYMENT_SYNCED')) return 'PAYMENT_SYNCED'
-  if (snapshots.length === 0) return null
   return 'PENDING'
 }
 
+// The compatibility endpoint reports processing evidence only. Each matched
+// group has the same money before and after, including manual-review results.
 function noOpChange(
-  receiptId: string,
   snapshots: readonly SaleFeeSnapshot[],
-  result: NormalizedReceiptPayments,
-  message?: string,
+  { receiptId, status, reason }: NormalizedReceiptPayments,
 ): FeeOrderChange {
-  if (snapshots.length === 0) {
-    return {
-      receiptId,
-      saleIds: [],
-      oldStatus: null,
-      newStatus: null,
-      attributed: null,
-      oldFeesPence: null,
-      newFeesPence: null,
-      feeDeltaPence: 0,
-      oldNetRevenuePence: null,
-      newNetRevenuePence: null,
-      marginDeltaPence: 0,
-      offsiteAdsFeePence: null,
-      vatOnOffsiteAdsFeePence: null,
-      source: 'ETSY_PAYMENT_API',
-      outcome: 'unmatched',
-      ...(message ? { message } : {}),
-      allocations: [],
-    }
-  }
-
-  const manual = result.status === 'MANUAL_REVIEW'
+  const matched = snapshots.length > 0
+  const manual = status === 'MANUAL_REVIEW'
+  const fees = matched ? penceTotal(snapshots, 'etsyFeesPence') : null
+  const net = matched ? penceTotal(snapshots, 'netRevenuePence') : null
   return {
     receiptId,
-    saleIds: snapshots.map((snapshot) => snapshot.id),
+    saleIds: snapshots.map(snapshot => snapshot.id),
     oldStatus: snapshots[0]?.status ?? null,
-    newStatus: statusWithoutPayment(snapshots, manual),
+    newStatus: matched ? statusWithoutPayment(snapshots, manual) : null,
     attributed: null,
-    oldFeesPence: penceTotal(snapshots, 'etsyFeesPence'),
-    newFeesPence: penceTotal(snapshots, 'etsyFeesPence'),
+    oldFeesPence: fees,
+    newFeesPence: fees,
     feeDeltaPence: 0,
-    oldNetRevenuePence: penceTotal(snapshots, 'netRevenuePence'),
-    newNetRevenuePence: penceTotal(snapshots, 'netRevenuePence'),
+    oldNetRevenuePence: net,
+    newNetRevenuePence: net,
     marginDeltaPence: 0,
     offsiteAdsFeePence: null,
     vatOnOffsiteAdsFeePence: null,
     source: 'ETSY_PAYMENT_API',
-    outcome: manual ? 'manual_review' : 'unchanged',
-    ...(message ? { message } : {}),
+    outcome: !matched ? 'unmatched' : manual ? 'manual_review' : 'unchanged',
+    ...(reason ? { message: reason } : {}),
     allocations: [],
   }
 }
 
-function noOpSummary(change: FeeOrderChange, manual: boolean): FeeReconciliationSummary {
-  if (change.saleIds.length === 0) {
-    return { ...createEmptyFeeReconciliationSummary(), unmatched: 1 }
+function recordNoOp(summary: FeeReconciliationSummary, change: FeeOrderChange) {
+  if (change.outcome === 'unmatched') {
+    summary.unmatched++
+    return
   }
-  return {
-    ...createEmptyFeeReconciliationSummary(),
-    matched: 1,
-    changed: 0,
-    unchanged: manual ? 0 : change.saleIds.length,
-    manualReview: manual ? change.saleIds.length : 0,
-    oldFeesPence: change.oldFeesPence ?? 0,
-    newFeesPence: change.newFeesPence ?? 0,
-    marginDeltaPence: 0,
-  }
+  summary.matched++
+  if (change.outcome === 'manual_review') summary.manualReview += change.saleIds.length
+  else summary.unchanged += change.saleIds.length
+  summary.oldFeesPence += change.oldFeesPence ?? 0
+  summary.newFeesPence += change.newFeesPence ?? 0
 }
 
 function hasPaymentAggregate(result: NormalizedReceiptPayments): boolean {
@@ -218,19 +181,18 @@ export async function previewPaymentReconciliation(
       normalized = normalizeReceiptPayments(receiptId, payments)
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Payment API unavailable'
-      normalized = normalizeReceiptPayments(receiptId, [])
-      normalized = { ...normalized, reason: message }
+      normalized = { ...normalizeReceiptPayments(receiptId, []), reason: message }
     }
     evidence.push(normalized.evidence)
 
     const grouped = groupSalesByReceipt(receiptId, snapshots)
-    const change = noOpChange(receiptId, grouped, normalized, normalized.reason)
+    const change = noOpChange(grouped, normalized)
     changes.push(change)
-    addSummary(summary, noOpSummary(change, normalized.status === 'MANUAL_REVIEW'))
+    recordNoOp(summary, change)
     if (normalized.reason && !hasPaymentAggregate(normalized)) {
       failures.push({
         receiptId,
-        status: normalized.status === 'MANUAL_REVIEW' ? 'MANUAL_REVIEW' : 'PENDING',
+        status: normalized.status,
         message: normalized.reason,
       })
     }

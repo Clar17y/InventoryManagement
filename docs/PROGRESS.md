@@ -264,6 +264,7 @@ npm run test:server:run   # Single run (server only)
 
 | Date | Agent | Task | Status | Branch |
 |------|-------|------|--------|--------|
+| 2027-01-01 | Codex | Review and simplify the combined order, stock receipt and Etsy fee changes for PR | Done | feature/sales-help-receipts |
 | 2027-01-01 | Codex | Automatically verify Etsy ledger fees and correct the postage basis | Done | feature/sales-help-receipts |
 | 2027-01-01 | Codex | Explain and recover failed Etsy imports, scan purchase receipts into stock drafts | Done | feature/sales-help-receipts |
 | 2026-08-19 | Claude + reviewers | PR #42 review fixes (label clearing, refresh semantics, restore fallback, DRY helpers) | Done | codex/editable-settings |
@@ -369,6 +370,13 @@ npm run test:server:run   # Single run (server only)
 ---
 
 ## Handoff Notes
+
+### 2027-01-01 · Combined branch review and simplification
+
+- [x] Claude reviewed the full branch from `e65d051` to `e6e5978`. The follow-up keeps expired Etsy grants recoverable, retries an interrupted ledger read from page one, shows VAT on seller fees in profit reporting and blocks a later credit before it consumes the file checksum when an original statement is needed.
+- [x] Pending imports now query only the current page’s paid receipt IDs. Fee status counts use the shared schema. Stock allocation and payment previews return fewer internal results. The old public Payment endpoint stays read-only.
+- **Checks** passed on the combined code. Vitest ran 1,657 tests across 102 files with two workers and 30-second command-line timeouts. ESLint covered the 91 changed TypeScript files. The client, server (with `--rootDir .` for shared contracts) and Vite type checks and production build passed. Chromium and WebKit used mock Etsy with disposable PostgreSQL. Checks covered the reconnect prompt, 43p of seller VAT within £8.68 of fees, credit rejection followed by successful replay, interrupted paging, order retries and a lost stock-save response.
+- **Follow-up** Keep the existing imported margin and Direct/Fair reclassification calculations separate from the delivery fee fix. Imported margin currently omits postage cost and packaging. Reclassification can count delivery twice when imported gross already includes it. See the runbook for a statement that predates the local order. No live financial changes were made during this review.
 
 ### 2027-01-01 · Automatic Etsy fee checks
 

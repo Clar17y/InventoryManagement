@@ -90,6 +90,7 @@ describe('EtsyOrdersSyncPanel', () => {
   }
 
   const shop = { connected: true, shopId: 'shop-a', userId: 'user-a', loginName: 'owner' }
+  const reconnect = new ApiError('Reconnect', 409, { code: 'etsy_reconnect_required' })
 
   async function openReopenablePanel(...ids: number[]) {
     const user = userEvent.setup()
@@ -137,6 +138,83 @@ describe('EtsyOrdersSyncPanel', () => {
         MANUAL_REVIEW: 0,
       },
     })
+  })
+
+  it('offers OAuth on an expired first load and retries a failed handoff', async () => {
+    const user = userEvent.setup()
+    mockGetStatus.mockResolvedValue(shop)
+    mockGetPendingOrders.mockRejectedValueOnce(reconnect)
+    vi.mocked(etsy.initiateAuth).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ authUrl: '#etsy-oauth', state: 'test' })
+    render(<EtsyOrdersSyncPanel isOpen onClose={mockOnClose} onImportComplete={mockOnImportComplete} />)
+    const connect = await screen.findByText('Connect Etsy Shop')
+    expect(connect).toHaveRole('button')
+    expect(screen.queryByText(/No pending orders|Pending orders \(0\)|^Connected$/)).toBeNull()
+    expect(screen.getByText(/Reconnect the same Etsy shop/)).toBeVisible()
+    await user.click(connect)
+    expect(await screen.findByText(/Could not connect to Etsy/)).toBeVisible()
+    const original = window.location.href
+    try {
+      await user.click(connect)
+      expect(window.location.hash).toBe('#etsy-oauth')
+      expect(etsy.initiateAuth).toHaveBeenCalledTimes(2)
+      expect(etsy.disconnect).not.toHaveBeenCalled()
+    } finally {
+      window.history.replaceState(null, '', original)
+    }
+  })
+
+  it.each([new Error('offline'), new ApiError('sign in', 401, {}), new ApiError('conflict', 409, {})])(
+    'does not offer Etsy reconnect or claim an empty list for other failures (case %#)', async failure => {
+      mockGetStatus.mockResolvedValue(shop)
+      mockGetPendingOrders.mockRejectedValueOnce(failure)
+      render(<EtsyOrdersSyncPanel isOpen onClose={mockOnClose} onImportComplete={mockOnImportComplete} />)
+      expect(await screen.findByText(/Could not load pending orders/)).toBeVisible()
+      expect(screen.queryByText(/Connect Etsy Shop|No pending orders/)).toBeNull()
+    }
+  )
+
+  it.each(['refresh', 'single', 'bulk'])('preserves partial results and retry details on an expired %s', async action => {
+    const { user, reopen } = await openReopenablePanel(11, 22)
+    mockImportOrdersBulk.mockResolvedValueOnce({
+      success: true, imported: 1, failed: 1, results: [
+        { receiptId: 11, success: true, feeReconciliation: { status: 'PENDING' } },
+        { receiptId: 22, success: false, shortages: [shortage] },
+      ],
+    })
+    await user.clear(card(22).getByRole('spinbutton'))
+    await user.type(card(22).getByRole('spinbutton'), '3.25')
+    await user.click(screen.getByText('Select All'))
+    await user.click(screen.getByText('Import Selected (2)'))
+    mockGetPendingOrders.mockResolvedValue({ orders: [order(22)] })
+    if (action === 'refresh') {
+      mockGetPendingOrders.mockRejectedValueOnce(reconnect)
+      await user.click(screen.getByText('Refresh'))
+    } else if (action === 'single') {
+      mockImportOrder.mockRejectedValueOnce(reconnect)
+      await user.click(card(22).getByText('Retry order #22'))
+    } else {
+      mockImportOrdersBulk.mockRejectedValueOnce(reconnect)
+      await user.click(screen.getByText('Import Selected (1)'))
+    }
+    expect(await screen.findByText('Connect Etsy Shop')).toBeVisible()
+    expect(screen.getByText(/Imported 1 of 2 orders. 1 failed/)).toBeVisible()
+    expect(screen.queryByText(/Order #11|Could not confirm the import/)).toBeNull()
+    expect(mockOnImportComplete).toHaveBeenCalledOnce()
+    expect(screen.getByText('Last check · Stock needed')).toBeVisible()
+    expect(screen.getByText('Retry order #22')).toBeDisabled()
+    expect(screen.getByLabelText(/Actual postage for order 22/)).toHaveValue(3.25)
+    if (action === 'refresh') {
+      mockGetPendingOrders.mockRejectedValueOnce(reconnect)
+      reopen()
+      await screen.findByText('Connect Etsy Shop')
+    }
+    await user.click(screen.getByText('Refresh'))
+    expect(await screen.findByText('Retry order #22')).toBeEnabled()
+    expect(screen.getByLabelText(/Actual postage for order 22/)).toHaveValue(3.25)
+    expect(screen.queryByText('Connect Etsy Shop')).toBeNull()
+    await user.click(screen.getByText('Retry order #22'))
+    expect(mockOnImportComplete).toHaveBeenCalledTimes(2)
   })
 
   it('restores matching failures and edited postage only after reloading the same shop, without draft picks or selections', async () => {
@@ -761,7 +839,7 @@ describe('EtsyOrdersSyncPanel', () => {
     })
   })
 
-  it('supports substituting lots when stock is insufficient', async () => {
+  it('keeps chosen substitutes through an expired receipt check and a successful refresh', async () => {
     const user = userEvent.setup()
 
     mockGetStatus.mockResolvedValue({ connected: true, shopId: '123', shopName: 'Shop' })
@@ -815,6 +893,7 @@ describe('EtsyOrdersSyncPanel', () => {
           ],
         })
       )
+      .mockRejectedValueOnce(reconnect)
       .mockResolvedValueOnce({
         success: true,
         sale: { id: 'sale-1', etsyOrderId: '12345', totalCost: 0, margin: 0, lines: 1 },
@@ -876,6 +955,12 @@ describe('EtsyOrdersSyncPanel', () => {
 
     await user.click(screen.getByRole('button', { name: /import with substitutions/i }))
 
+    expect(await screen.findByText('Connect Etsy Shop')).toBeVisible()
+    expect(screen.getByText('Import with substitutions')).toBeDisabled()
+    await user.click(screen.getByText('Refresh'))
+    expect(screen.getByText('Import with substitutions')).toBeEnabled()
+    await user.click(screen.getByText('Import with substitutions'))
+    expect(mockImportOrder.mock.calls[2]).toEqual(mockImportOrder.mock.calls[1])
     await waitFor(() => {
       expect(mockImportOrder).toHaveBeenNthCalledWith(2, {
         receiptId: 12345,

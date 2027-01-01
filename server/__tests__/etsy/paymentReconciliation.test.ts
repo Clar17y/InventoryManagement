@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 describe('Etsy Payment normalizer', () => {
-  it('stores aggregate values but does not authorize profit writes by default', () => {
+  it('reports the processing amounts and leaves seller fees pending', () => {
     delete process.env.ETSY_PAYMENT_FEES_VALIDATED;
 
     expect(normalizeReceiptPayments('4137418052', [paymentFixture])).toMatchObject({
@@ -60,7 +60,6 @@ describe('Etsy Payment normalizer', () => {
         paymentNetPence: 3023,
       },
       status: 'PENDING',
-      canApplyCanonicalFees: false,
     });
   });
 
@@ -78,7 +77,6 @@ describe('Etsy Payment normalizer', () => {
 
     expect(normalizeReceiptPayments('4137418052', [liveShape])).toMatchObject({
       status: 'PENDING',
-      canApplyCanonicalFees: false,
       evidence: {
         paymentGrossPence: 2999,
         paymentFeesPence: 400,
@@ -91,7 +89,6 @@ describe('Etsy Payment normalizer', () => {
     process.env.ETSY_PAYMENT_FEES_VALIDATED = 'true';
     expect(normalizeReceiptPayments('4137418052', [paymentFixture])).toMatchObject({
       status: 'PENDING',
-      canApplyCanonicalFees: false,
       evidence: { paymentFeesPence: 976 },
     });
   });
@@ -122,7 +119,7 @@ describe('Etsy Payment normalizer', () => {
           adjusted_net: { amount: 0, divisor: 100, currency_code: 'USD' },
         }),
       ])
-    ).toMatchObject({ status: 'MANUAL_REVIEW', canApplyCanonicalFees: false });
+    ).toMatchObject({ status: 'MANUAL_REVIEW', evidence: { paymentFeesPence: null } });
   });
 
   it('sums multiple same-currency payment records exactly in pence', () => {
@@ -147,15 +144,15 @@ describe('Etsy Payment normalizer', () => {
       normalizeReceiptPayments('4137418052', [
         payment({ amount_net: { amount: 2500, divisor: 100, currency_code: 'GBP' } }),
       ])
-    ).toMatchObject({ status: 'MANUAL_REVIEW', canApplyCanonicalFees: false });
+    ).toMatchObject({ status: 'MANUAL_REVIEW', evidence: { paymentFeesPence: null } });
   });
 
-  it('marks non-zero adjusted values as manual review without canonical authorization', () => {
+  it('withholds payment totals when adjustment values need review', () => {
     expect(
       normalizeReceiptPayments('4137418052', [
         payment({ adjusted_fees: { amount: 1, divisor: 100, currency_code: 'GBP' } }),
       ])
-    ).toMatchObject({ status: 'MANUAL_REVIEW', canApplyCanonicalFees: false });
+    ).toMatchObject({ status: 'MANUAL_REVIEW', evidence: { paymentFeesPence: null } });
   });
 
   it('rejects missing and mismatched nested money currency codes', () => {
@@ -178,6 +175,31 @@ describe('Etsy Payment normalizer', () => {
 });
 
 describe('Etsy Payment reconciliation orchestration', () => {
+  it('counts receipt groups and their sale rows separately without changing any totals', async () => {
+    const db = createFeeDbFixture({ sales: [
+      sale({ id: 'one', etsyOrderId: '4137418052', etsyFeesPence: 200, netRevenuePence: 900 }),
+      sale({ id: 'two', etsyOrderId: '4137418052-1', etsyFeesPence: 50, netRevenuePence: 130 }),
+      sale({ id: 'third', etsyOrderId: '4137418053', etsyFeesPence: 350, netRevenuePence: 2550 }),
+    ] });
+    const invalid = (receipt_id: number) => payment({
+      receipt_id, amount_net: { amount: 0, divisor: 100, currency_code: 'GBP' },
+    });
+    const deps = dependencies(new Map([
+      [4137418052, [paymentFixture]], [4137418053, [invalid(4137418053)]], [4137418054, [invalid(4137418054)]],
+    ]), db);
+    const preview = await previewPaymentReconciliation({ receiptIds: ['4137418052', '4137418053', '4137418054'] }, deps);
+    expect(preview.summary).toMatchObject({
+      matched: 2, unmatched: 1, unchanged: 2, manualReview: 1, changed: 0,
+      oldFeesPence: 600, newFeesPence: 600, marginDeltaPence: 0,
+    });
+    expect(preview.changes).toMatchObject([
+      { outcome: 'unchanged', oldNetRevenuePence: 1030, newNetRevenuePence: 1030 },
+      { outcome: 'manual_review', oldNetRevenuePence: 2550, newNetRevenuePence: 2550 },
+      { outcome: 'unmatched', oldStatus: null, newStatus: null, oldFeesPence: null, newFeesPence: null },
+    ]);
+    expect(db.writeCount).toBe(0);
+  });
+
   it.each(['PENDING', 'LEDGER_VERIFIED', 'PAYMENT_SYNCED', 'STATEMENT_VERIFIED', 'MANUALLY_VERIFIED'] as const)(
     'cannot replace seller fees with processing for a %s sale or its historical sibling',
     async status => {

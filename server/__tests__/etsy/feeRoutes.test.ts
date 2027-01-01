@@ -234,6 +234,45 @@ describe('Etsy fee reconciliation routes', () => {
     expect(db.writeCount).toBe(0)
   })
 
+  it('returns a distinct conflict for a credit without its original statement, then accepts the same file', async () => {
+    const db = createFeeDbFixture({ sales: [sale({
+      id: 's1', etsyOrderId: '4137418052', status: 'LEDGER_VERIFIED',
+      etsyFeeReconciliationSource: 'ETSY_LEDGER', offsiteAdsAttributed: true,
+      etsyFeesPence: 976, netRevenuePence: 3023, marginPence: 1623,
+      previousOffsiteAdsFeePence: 480, previousVatOnOffsiteAdsFeePence: 96,
+    })] })
+    const started = await startRouter({ ...dependencies(), db })
+    activeServer = started.server
+    const post = (action: string, body: unknown) => fetch(`${started.baseUrl}/statements/${action}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    })
+    const credit = { statementMonth: '2025-08', fileName: 'credit.csv', csv: `Date,Type,Description,Info,Currency,Amount,Fees & Taxes,Net
+2 Aug 2025,Marketing,Credit for Offsite Ads fee,Order #4137418052,GBP,0,1.00,1.00
+2 Aug 2025,Tax,Credit for VAT on Offsite Ads fee,Order #4137418052,GBP,0,0.20,0.20` }
+    for (const allowStatementRevision of [false, true]) {
+      for (const [action, extra] of [['preview', {}], ['apply', { fingerprint: 'a'.repeat(64) }]] as const) {
+        const response = await post(action, { ...credit, ...extra, allowStatementRevision })
+        expect(response.status).toBe(409)
+        expect(await response.json()).toEqual({
+          code: 'STATEMENT_PREREQUISITE_REQUIRED',
+          error: expect.stringContaining('order 4137418052'),
+        })
+      }
+    }
+    expect(db.writeCount).toBe(0)
+    expect(db.imports).toEqual([])
+
+    for (const statement of [{ statementMonth: '2025-07', fileName: 'original.csv', csv: attributedCsv }, credit]) {
+      const { fingerprint } = await (await post('preview', statement)).json() as { fingerprint: string }
+      const response = await post('apply', { ...statement, fingerprint })
+      expect(await response.json()).toMatchObject({ applied: true, duplicate: false })
+    }
+    expect(db.sales[0]).toMatchObject({ etsyFeesPence: 856, netRevenuePence: 3143, marginPence: 1743 })
+    const repeat = await post('apply', { ...credit, fingerprint: 'a'.repeat(64) })
+    expect(await repeat.json()).toMatchObject({ applied: false, duplicate: true })
+    expect(db.saleWriteCount).toBe(2)
+  })
+
   it('returns duplicate semantics for a repeated statement checksum', async () => {
     const started = await startRouter()
     activeServer = started.server
@@ -499,6 +538,7 @@ describe('Etsy fee reconciliation routes', () => {
       { status: 'STATEMENT_VERIFIED' as const, count: 2 },
       { status: 'MANUALLY_VERIFIED' as const, count: 4 },
       { status: 'LEDGER_VERIFIED' as const, count: 3 },
+      { status: 'UNKNOWN' as never, count: 9 },
     ]))
     const started = await startRouter({
       ...dependencies(),

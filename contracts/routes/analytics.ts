@@ -64,6 +64,7 @@ export const analyticsProfitResponseSchema = z.object({
     packaging: z.number().finite().nonnegative(),
     offsiteAds: z.number().finite().nonnegative(),
     offsiteAdsVat: z.number().finite().nonnegative(),
+    vatOnSellerFees: z.number().finite().nonnegative().optional(),
   }),
   marginByHamper: z.array(
     z.object({

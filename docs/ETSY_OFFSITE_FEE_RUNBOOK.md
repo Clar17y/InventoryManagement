@@ -57,7 +57,7 @@ Apply the additive `20270101151000_etsy_ledger_verification` migration and regen
 
 - The import saves the originating shop and the first due time with the sale. The first check waits until at least two minutes after Etsy created the receipt. Imported older orders can be checked straight away. An offline API or worker cannot roll back the sale.
 - The reader always uses the shop saved with the import, even if the default shop changes. It checks the receipt, gross including delivery once, item transactions, settled payment and GBP amounts. It starts at the beginning of the sale month in London time. The grace period ends 24 hours after the later of month end or the most recent relevant dispatch, payment or ledger timestamp.
-- The reader checks all pages in windows of up to 16 days. When a fee could be missing or late it can extend the search through the available entries, up to 96 days from the start of the sale month and 100 pages in total. Inconsistent dates, duplicate entries, gaps and incomplete evidence cannot produce a verified zero.
+- The reader checks all pages in windows of up to 16 days. When a fee could be missing or late it can extend the search through the available entries, up to 96 days from the start of the sale month and 100 pages in total. If the entry count changes while reading or a page is short, the server discards the partial result and retries from the first page. Inconsistent dates, duplicate entries, gaps and incomplete evidence cannot produce a verified zero.
 - A positive Offsite Ads charge links to the receipt. Its VAT links to the charge through Etsy’s parent entry ID. An early match gets a final recheck after the grace period. An order with no ad charge stays pending until that period has ended and the required entries are present.
 - While waiting for dispatch, settlement or the shop to reconnect, the server checks every six hours during the first week after the sale, then daily. These waits, a scheduled month-end check and a successful read reset the temporary failure count. A temporary read failure gets up to eight retries, starting after five minutes and increasing to daily. Restarting the server resumes saved checks.
 - A successful check replaces the estimated order charges with the actual transaction, delivery, regulatory, processing and Offsite Ads fees plus their VAT. The existing listing allowance remains separately labelled as an estimate included in the total. Shop advertising, new listings and renewals cannot reliably be assigned to individual orders and are excluded from the ledger allocation. Net revenue and margin change by the same fee delta, once.
@@ -65,9 +65,9 @@ Apply the additive `20270101151000_etsy_ledger_verification` migration and regen
 
 ## 3. Handling exceptions
 
-A refund, credit, ambiguous order group, unsupported currency, conflicting amounts or exhausted retries requires attention. If the original shop is disconnected, reconnect it to resume its checks. The previous amounts stay in place. Check the reason on the expanded sale. With the right Etsy shop connected, **Check again** requests a fresh read for a single eligible order. The API accepts a local sale ID only. It cannot override a completed statement or manual resolution.
+A refund, credit, ambiguous order group, unsupported currency, conflicting amounts or exhausted retries requires attention. If the original shop’s access has expired, open **Sales → Import Etsy orders → Connect Etsy Shop** and reconnect the same shop. Its checks remain scheduled. To see new orders after reconnecting, reopen the panel or tap **Refresh**. The previous amounts stay in place. Check the reason on the expanded sale. With the right Etsy shop connected, **Check again** requests a fresh read for a single eligible order. The API accepts a local sale ID only. It cannot override a completed statement or manual resolution.
 
-Use the original monthly CSV for missing or conflicting order evidence, including later credits. Where a credit relies on an earlier statement, import the original charge month first. The CSV verifies the Offsite Ads components. It does not recalculate unrelated processing or seller fees. Use the explicit manual workflow for any remaining exception. Never infer a missing ad charge from a percentage or from the processing payment alone.
+Use the original monthly CSV for missing or conflicting order evidence, including later credits. For a later credit on an order checked by the ledger, import the statement containing the original charge first. If that statement is missing, the whole credit file is blocked before saving any changes. After applying the original statement, preview and apply the same credit file again. Revision confirmation cannot skip this step. The CSV verifies the Offsite Ads components. It does not recalculate unrelated processing or seller fees. Use the explicit manual workflow for any remaining exception. Never infer a missing ad charge from a percentage or from the processing payment alone.
 
 The optional Payment preview remains for diagnostics. Old clients calling Payment apply receive a read-only result. The validation flag is ignored, even if a prior deployment set it to true. Historical `PAYMENT_SYNCED` data remains distinguishable from verified orders.
 
@@ -227,6 +227,12 @@ Apply is atomic per statement transaction. It updates only unambiguous local Ets
 The Payment endpoint only checks processing data. The CSV workflow uses its own preview fingerprint and explicit apply action.
 
 ## 8. Stale previews, duplicate imports, and manual review
+
+### Original statement needed (`409 STATEMENT_PREREQUISITE_REQUIRED`)
+
+A credit for an order awaiting or carrying a ledger check may need evidence from a previous monthly statement. The response identifies the affected orders. No sales, check schedules or statement records are changed. Find each original Offsite Ads charge in Etsy, apply the relevant statement first, then preview the unmodified credit file again. The revision checkbox cannot authorise a credit without its original statement.
+
+If the original file is reported as a duplicate and the order is still missing its original charge, stop and check the saved import with the data owner. This can happen if the file was applied before the order existed locally. Re-uploading the same file does not attach it to a later sale. Do not edit a statement to bypass duplicate detection.
 
 ### Stale preview (`409 RECONCILIATION_CONFLICT`)
 

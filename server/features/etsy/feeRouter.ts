@@ -14,6 +14,7 @@ import {
 import {
   applyStatementReconciliation,
   previewStatementReconciliation,
+  StatementPrerequisiteError,
   StatementReconciliationConflictError,
   createPrismaFeeReconciliationRepository,
   type FeeReconciliationRepository,
@@ -30,7 +31,11 @@ import {
   etsyStatementFeeApplyBodySchema,
   etsyStatementFeePreviewBodySchema,
 } from '#contracts/routes/etsyFees'
-import type { EtsyFeeReconciliationStatusCounts } from '#contracts/domain/etsyFees'
+import {
+  etsyFeeReconciliationStatusSchema,
+  type EtsyFeeReconciliationStatus,
+  type EtsyFeeReconciliationStatusCounts,
+} from '#contracts/domain/etsyFees'
 
 export interface EtsyFeeRouterDependencies {
   db?: FeeReconciliationRepository
@@ -39,16 +44,6 @@ export interface EtsyFeeRouterDependencies {
   summary?: () => Promise<EtsyFeeReconciliationStatusCounts>
   countEtsyFeeReconciliationStatuses?: () => Promise<FeeReconciliationStatusCount[]>
 }
-
-const RECONCILIATION_STATUSES = [
-  'NOT_APPLICABLE',
-  'PENDING',
-  'PAYMENT_SYNCED',
-  'LEDGER_VERIFIED',
-  'STATEMENT_VERIFIED',
-  'MANUALLY_VERIFIED',
-  'MANUAL_REVIEW',
-] as const
 
 class StatementInputValidationError extends Error {
   constructor(message: string) {
@@ -144,22 +139,16 @@ function validationError(res: Response, error: unknown) {
 }
 
 function conflictError(res: Response, error: Error) {
-  return res.status(409).json({ error: error.message, code: 'RECONCILIATION_CONFLICT' })
+  const code = error instanceof StatementPrerequisiteError ? error.code : 'RECONCILIATION_CONFLICT'
+  return res.status(409).json({ error: error.message, code })
 }
 
 function createDefaultSummaryProvider(
   aggregate?: () => Promise<FeeReconciliationStatusCount[]>,
 ): () => Promise<EtsyFeeReconciliationStatusCounts> {
   return async () => {
-    const counts: EtsyFeeReconciliationStatusCounts = {
-      NOT_APPLICABLE: 0,
-      PENDING: 0,
-      PAYMENT_SYNCED: 0,
-      LEDGER_VERIFIED: 0,
-      STATEMENT_VERIFIED: 0,
-      MANUALLY_VERIFIED: 0,
-      MANUAL_REVIEW: 0,
-    }
+    const statuses = etsyFeeReconciliationStatusSchema.options
+    const counts = Object.fromEntries(statuses.map((status) => [status, 0])) as Record<EtsyFeeReconciliationStatus, number>
     const rows = await (aggregate ?? (async () => {
       const grouped = await prisma.sale.groupBy({
         by: ['etsyFeeReconciliationStatus'],
@@ -172,9 +161,7 @@ function createDefaultSummaryProvider(
       }))
     }))()
     for (const row of rows) {
-      if (RECONCILIATION_STATUSES.includes(row.status)) {
-        counts[row.status] = (counts[row.status] ?? 0) + row.count
-      }
+      if (statuses.includes(row.status)) counts[row.status] += row.count
     }
     return counts
   }

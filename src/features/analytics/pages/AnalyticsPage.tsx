@@ -129,7 +129,8 @@ export default function Analytics() {
 
       {(sales?.unverifiedEtsySales ?? 0) > 0 && (
         <div className="card border-amber-200 bg-amber-50 text-sm text-amber-800">
-          {sales?.unverifiedEtsySales} Etsy sales in this period still need statement verification
+          Fees for {sales?.unverifiedEtsySales} Etsy {sales?.unverifiedEtsySales === 1 ? 'sale' : 'sales'} in this period
+          {' '}are still unverified. Open Sales to check the status.
         </div>
       )}
 

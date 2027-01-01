@@ -110,6 +110,16 @@ describe('Etsy ledger snapshots', () => {
 
   it.each([
     empty, { count: 101, results: [] }, { count: 102, results: [entry(100), entry(101)] },
+  ])('discards a changing or short page and starts the next attempt from zero %#', async changed => {
+    const { getEntries, read } = setup()
+    getEntries.mockResolvedValueOnce(page(101)).mockResolvedValueOnce(changed)
+    await expect(read('1', period)).rejects.not.toBeInstanceOf(LedgerReview)
+    getEntries.mockResolvedValueOnce(page(101)).mockResolvedValueOnce(page(101, 100))
+    expect((await read('1', period)).size).toBe(101)
+    expect(getEntries.mock.calls.slice(0, 4).map(call => call[3])).toEqual([0, 100, 0, 100])
+  })
+
+  it.each([
     { count: 101, results: [entry(101)] }, { count: 101, results: [entry(0)] },
     { count: 101, results: [{ ...entry(100), entry_id: 500 }] },
     { count: 101, results: [{ ...entry(100), sequence_number: 200 }] },
@@ -118,7 +128,7 @@ describe('Etsy ledger snapshots', () => {
     { count: 101, results: [{ ...entry(100), entry_id: Number.MAX_SAFE_INTEGER + 1 }] },
     { count: 101, results: [{ ...entry(100), sequence_number: 1.5 }] },
     { count: 101, results: [entry(100), entry(101)] },
-  ])('rejects truncated, changed or malformed pages %#', async badPage => {
+  ])('requires review for malformed or contradictory entries %#', async badPage => {
     const { getEntries, read } = setup()
     getEntries.mockResolvedValueOnce(page(101)).mockResolvedValueOnce(badPage)
     await expect(read('1', period)).rejects.toThrow(LedgerReview)

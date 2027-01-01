@@ -99,8 +99,13 @@ export interface NewStatementImport {
   checksum: string
 }
 
+export interface StatementSaleSnapshot extends SaleFeeSnapshot {
+  /** A new import is still queued for its first ledger result. */
+  ledgerCheckPending?: boolean
+}
+
 export interface FeeReconciliationRepository {
-  listEtsySaleSnapshots(): Promise<SaleFeeSnapshot[]>
+  listEtsySaleSnapshots(): Promise<StatementSaleSnapshot[]>
   countEtsyFeeReconciliationStatuses?(): Promise<FeeReconciliationStatusCount[]>
   findStatementImportByChecksum(checksum: string): Promise<SavedStatementImport | null>
   transaction<T>(work: (tx: FeeReconciliationTransaction) => Promise<T>): Promise<T>
@@ -118,11 +123,25 @@ export interface FeeReconciliationTransaction {
 }
 
 export class StatementReconciliationConflictError extends Error {
-  readonly code = 'STATEMENT_RECONCILIATION_CONFLICT'
+  readonly code: string = 'STATEMENT_RECONCILIATION_CONFLICT'
 
   constructor(message: string) {
     super(message)
     this.name = 'StatementReconciliationConflictError'
+  }
+}
+
+/** A later credit needs its original statement first. Revision consent cannot replace it. */
+export class StatementPrerequisiteError extends StatementReconciliationConflictError {
+  override readonly code = 'STATEMENT_PREREQUISITE_REQUIRED'
+
+  constructor(receiptIds: readonly string[]) {
+    const orders = receiptIds.length === 1 ? 'order' : 'orders'
+    super(
+      `This statement has a later credit for ${orders} ${receiptIds.join(', ')}, but the original charge has not been imported from a statement. `
+      + 'Nothing was saved. Import the statement containing the original charge first, then preview this file again.',
+    )
+    this.name = 'StatementPrerequisiteError'
   }
 }
 
@@ -257,6 +276,31 @@ function hasMixedStatementOperations(evidence: NormalizedOrderEvidence): boolean
     evidence.statement.vatOnOffsiteAdsFee.operation,
   ]
   return operations.includes('credit_adjustment') && operations.includes('absolute')
+}
+
+function awaitsOriginalStatement(snapshot: StatementSaleSnapshot): boolean {
+  if (isManualVerification(snapshot)) return false
+  return snapshot.status === 'LEDGER_VERIFIED'
+    || snapshot.etsyFeeReconciliationSource === 'ETSY_LEDGER'
+    || (snapshot.status === 'PENDING' && snapshot.ledgerCheckPending === true)
+}
+
+/**
+ * Applying a file permanently consumes its checksum. Refuse the whole file
+ * before any write so its credits can be replayed after the original statement.
+ */
+function groupStatementSales(parsed: ParsedEtsyStatement, snapshots: readonly StatementSaleSnapshot[]) {
+  const missing: string[] = []
+  const groups = Array.from(parsed.evidenceByReceipt.values(), evidenceItem => {
+    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
+    if (isCreditAdjustment(evidenceItem) && !hasMixedStatementOperations(evidenceItem)
+      && grouped.some(awaitsOriginalStatement)) {
+      missing.push(evidenceItem.receiptId)
+    }
+    return { evidenceItem, grouped }
+  })
+  if (missing.length) throw new StatementPrerequisiteError(missing)
+  return groups
 }
 
 function trustedPriorFailure(
@@ -671,15 +715,15 @@ async function buildStatementPlan(
   db: FeeReconciliationRepository,
 ): Promise<ReconciliationPlan> {
   const snapshots = await db.listEtsySaleSnapshots()
-  const evidence = [...parsed.evidenceByReceipt.values()]
+  // Check every order before revision conflicts, which the operator can confirm.
+  const groups = groupStatementSales(parsed, snapshots)
   const summary = createEmptyFeeReconciliationSummary()
   const changes: FeeOrderChange[] = []
   const salePlans: SalePlan[] = []
 
-  for (const evidenceItem of evidence) {
+  for (const { evidenceItem, grouped } of groups) {
     if (evidenceItem.attributed === true) summary.attributed += 1
     if (evidenceItem.attributed === false) summary.notAttributed += 1
-    const grouped = groupSalesByReceipt(evidenceItem.receiptId, snapshots)
     if (grouped.length === 0) {
       summary.unmatched += 1
       changes.push(createUnmatchedChange(evidenceItem.receiptId, evidenceItem))
@@ -849,8 +893,9 @@ function snapshotFromPrisma(row: {
   etsyStatementImportId: string | null
   etsyManualResolutionNote: string | null
   etsyStatementImport: { statementMonth: Date } | null
+  etsyLedgerNextCheckAt: Date | null
   updatedAt: Date
-}): SaleFeeSnapshot {
+}): StatementSaleSnapshot {
   const toPence = (value: { toNumber(): number }): number => Math.round(value.toNumber() * 100)
   return {
     id: row.id,
@@ -870,6 +915,7 @@ function snapshotFromPrisma(row: {
     etsyStatementMonth: statementMonthFromDate(row.etsyStatementImport?.statementMonth ?? null),
     etsyManualResolutionNote: row.etsyManualResolutionNote,
     status: row.etsyFeeReconciliationStatus,
+    ledgerCheckPending: row.etsyLedgerNextCheckAt != null,
     updatedAt: row.updatedAt.toISOString(),
   }
 }
@@ -908,6 +954,7 @@ export function createPrismaFeeReconciliationRepository(prisma: PrismaClient): F
           etsyStatementImportId: true,
           etsyManualResolutionNote: true,
           etsyStatementImport: { select: { statementMonth: true } },
+          etsyLedgerNextCheckAt: true,
           updatedAt: true,
         },
       })

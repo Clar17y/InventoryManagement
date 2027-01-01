@@ -22,7 +22,7 @@ function formatShortDate(label: string) {
   return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })
 }
 
-const feeColors = ['#16a34a', '#0ea5e9', '#a855f7', '#f59e0b', '#ef4444', '#64748b', '#334155', '#c2410c', '#7c3aed']
+const feeColors = ['#16a34a', '#0ea5e9', '#a855f7', '#f59e0b', '#ef4444', '#64748b', '#334155', '#c2410c', '#7c3aed', '#0d9488']
 
 export default function ProfitCharts({ data }: { data: AnalyticsProfitResponse | null }) {
   if (!data) {
@@ -43,6 +43,7 @@ export default function ProfitCharts({ data }: { data: AnalyticsProfitResponse |
     { name: 'Packaging', value: data.feeBreakdown.packaging },
     { name: 'Offsite Ads', value: data.feeBreakdown.offsiteAds },
     { name: 'VAT on Offsite Ads', value: data.feeBreakdown.offsiteAdsVat },
+    { name: 'VAT on seller fees', value: data.feeBreakdown.vatOnSellerFees ?? 0 },
   ].filter((d) => Number(d.value) > 0)
 
   const hasNetProfit = data.dailyTrend.every((p) => typeof p.netProfit === 'number')

@@ -139,6 +139,17 @@ export class RealEtsyClient implements IEtsyClient {
     });
 
     if (!response.ok) {
+      // Etsy reports an expired or revoked refresh grant as a bad request.
+      // Keep the provider response out of errors, including malformed JSON.
+      if (response.status === 400) {
+        const body = await response.json().catch((error: unknown) => {
+          if (error instanceof SyntaxError) return null;
+          throw error;
+        });
+        if (body?.error === 'invalid_grant') {
+          throw new EtsyApiError(401, 'Reconnect this Etsy account');
+        }
+      }
       throw new EtsyApiError(
         response.status,
         'Failed to refresh Etsy tokens',

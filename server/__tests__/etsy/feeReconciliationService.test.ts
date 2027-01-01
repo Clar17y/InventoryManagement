@@ -3,6 +3,7 @@ import {
   applyStatementReconciliation,
   createPrismaFeeReconciliationRepository,
   previewStatementReconciliation,
+  StatementPrerequisiteError,
   StatementReconciliationConflictError,
 } from '../../lib/etsy/fees/reconciliationService'
 import type { FeeReconciliationRepository } from '../../lib/etsy/fees/reconciliationService'
@@ -779,6 +780,83 @@ describe('Etsy statement reconciliation service', () => {
     expect(db.writeCount).toBe(0)
   })
 
+  const novemberCsv = `Date,Type,Description,Info,Currency,Amount,Fees & Taxes,Net
+2 Nov 2023,Sale,Payment for Order #3102744549,,GBP,60.29,-3.32,56.97
+2 Nov 2023,Marketing,Fee for sale through Offsite Ads,Order #3102744549,GBP,0,-7.23,-7.23
+2 Nov 2023,Tax,VAT on Offsite Ads fee,Order #3102744549,GBP,0,-1.45,-1.45`
+  const ledgerSale = (overrides: Parameters<typeof novemberVerifiedSale>[0] = {}) => novemberVerifiedSale({
+    status: 'LEDGER_VERIFIED', etsyFeeReconciliationSource: 'ETSY_LEDGER',
+    etsyStatementImportId: null, etsyStatementMonth: null, ...overrides,
+  })
+  const vatOnlyCreditCsv = decemberCreditCsv.split('\n').filter((line) => !line.includes('Credit for Offsite')).join('\n')
+  const mixedOrdersCsv = `${decemberCreditCsv}
+3 Dec 2023,Sale,Payment for Order #3102744550,,GBP,50.00,-5.00,45.00`
+
+  it.each([
+    ['verified ledger fee', {}, decemberCreditCsv],
+    ['VAT-only credit', {}, vatOnlyCreditCsv],
+    ['independent order in the same file', {}, mixedOrdersCsv],
+    ['pending recheck', { status: 'PENDING' as const }, decemberCreditCsv],
+    ['ledger review', { status: 'MANUAL_REVIEW' as const }, decemberCreditCsv],
+    ['ledger result without an ad fee', { offsiteAdsAttributed: false, previousOffsiteAdsFeePence: 0, previousVatOnOffsiteAdsFeePence: 0 }, decemberCreditCsv],
+    ['new import queued for its first check', { status: 'PENDING' as const, etsyFeeReconciliationSource: null, ledgerCheckPending: true }, decemberCreditCsv],
+  ])('refuses a credit before its original statement without writing (%s)', async (_label, overrides, csv) => {
+    const db = createFeeDbFixture({ sales: [
+      { ...ledgerSale(), ...overrides },
+      sale({ id: 'ordinary-sale', etsyOrderId: '3102744550' }),
+    ] })
+    const before = structuredClone(db.sales)
+    for (const allowStatementRevision of [false, true]) {
+      const statement = { ...decemberInput(csv), allowStatementRevision }
+      const preview = previewStatementReconciliation(statement, db)
+      await expect(preview).rejects.toBeInstanceOf(StatementPrerequisiteError)
+      await expect(preview).rejects.toThrow(/order 3102744549.*Import the statement containing the original charge first, then preview this file again/)
+      await expect(applyStatementReconciliation({ ...statement, fingerprint: 'a'.repeat(64) }, db))
+        .rejects.toBeInstanceOf(StatementPrerequisiteError)
+    }
+    expect(db.sales).toEqual(before)
+    expect(db.imports).toEqual([])
+    expect(db.writeCount).toBe(0)
+  })
+
+  it('applies the identical credit once after the original statement', async () => {
+    const db = createFeeDbFixture({ sales: [ledgerSale()] })
+    const credit = decemberInput()
+    await expect(previewStatementReconciliation(credit, db)).rejects.toBeInstanceOf(StatementPrerequisiteError)
+
+    const original = { csv: novemberCsv, statementMonth: '2023-11', fileName: 'november.csv' }
+    const originalPreview = await previewStatementReconciliation(original, db)
+    await applyStatementReconciliation({ ...original, fingerprint: originalPreview.fingerprint }, db)
+    const preview = await previewStatementReconciliation(credit, db)
+    const ready = { ...credit, fingerprint: preview.fingerprint }
+    expect(await applyStatementReconciliation(ready, db)).toMatchObject({ applied: true, duplicate: false })
+    const writes = db.writeCount
+    expect(await applyStatementReconciliation(ready, db)).toMatchObject({ applied: false, duplicate: true })
+    expect(db.writeCount).toBe(writes)
+    expect(db.saleWriteCount).toBe(2)
+    expect(db.sales[0]).toMatchObject({
+      status: 'STATEMENT_VERIFIED', etsyStatementMonth: '2023-12',
+      etsyFeesPence: 1016, netRevenuePence: 5013, marginPence: 3184,
+      previousOffsiteAdsFeePence: 570, previousVatOnOffsiteAdsFeePence: 114,
+    })
+  })
+
+  it('reports a missing original statement before a revision that consent could resolve', async () => {
+    const db = createFeeDbFixture({ sales: [
+      ledgerSale({ id: 'revision', etsyOrderId: '3102744540' }), ledgerSale(),
+    ] })
+    const csv = `${decemberCreditCsv}
+3 Dec 2023,Sale,Payment for Order #3102744540,,GBP,50.00,-5.00,45.00`
+    await expect(previewStatementReconciliation(decemberInput(csv), db)).rejects.toBeInstanceOf(StatementPrerequisiteError)
+  })
+
+  it('names every order that needs an original statement', async () => {
+    const other = '3102744551'
+    const csv = `${decemberCreditCsv}\n${decemberCreditCsv.split('\n').slice(1).join('\n').replaceAll('3102744549', other)}`
+    const db = createFeeDbFixture({ sales: [ledgerSale(), ledgerSale({ id: 'other', etsyOrderId: other })] })
+    await expect(previewStatementReconciliation(decemberInput(csv), db)).rejects.toThrow(`orders 3102744549, ${other}`)
+  })
+
   it('round-trips the complete persisted summary through the Prisma adapter', async () => {
     const summary = {
       matched: 2,
@@ -842,6 +920,7 @@ describe('Etsy statement reconciliation service', () => {
             etsyStatementImportId: 'statement-import-2023-11',
             etsyManualResolutionNote: 'Checked against Etsy exports',
             etsyStatementImport: { statementMonth: new Date('2023-11-01T00:00:00.000Z') },
+            etsyLedgerNextCheckAt: new Date('2023-12-02T00:00:00.000Z'),
             updatedAt: new Date('2023-12-01T00:00:00.000Z'),
           }]
         },
@@ -855,12 +934,14 @@ describe('Etsy statement reconciliation service', () => {
         etsyStatementImportId: 'statement-import-2023-11',
         etsyStatementMonth: '2023-11',
         etsyManualResolutionNote: 'Checked against Etsy exports',
+        ledgerCheckPending: true,
       }),
     ])
     expect(saleSelect).toMatchObject({
       etsyStatementImportId: true,
       etsyManualResolutionNote: true,
       etsyStatementImport: { select: { statementMonth: true } },
+      etsyLedgerNextCheckAt: true,
     })
   })
 
